@@ -1,76 +1,96 @@
-from flask import Flask, jsonify, request, send_from_directory
-from flask_cors import CORS
-import yfinance as yf
-import traceback
 import os
+import re
+from pathlib import Path
 
-app = Flask(__name__, static_folder="main")
-CORS(app)
+import yfinance as yf
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+
+PUBLIC_DIR = Path(__file__).resolve().parent / "public"
+
+# Yahoo only serves ~7 days of 1m data; daily candles need a longer window
+# so the indicators have enough history to warm up.
+PERIOD_BY_INTERVAL = {
+    "1m": "7d",
+    "5m": "7d",
+    "15m": "7d",
+    "30m": "7d",
+    "1d": "1y",
+}
+SYMBOL_RE = re.compile(r"^[A-Z0-9.\-=^]{1,20}$")
+OHLC = ["Open", "High", "Low", "Close"]
+
+app = Flask(__name__, static_folder=str(PUBLIC_DIR), static_url_path="")
+CORS(app, resources={r"/api/*": {"origins": "*"}})
+
 
 @app.route("/")
 def index():
-    return send_from_directory("", "index.html")
+    return app.send_static_file("index.html")
 
-@app.route("/styles.css")
-def styles():
-    return send_from_directory("", "styles.css")
 
-@app.route("/main.js")
-def script_main():
-    return send_from_directory("", "main.js")
+@app.route("/api/health")
+def health():
+    return jsonify({"status": "ok"})
+
 
 @app.route("/api/ohlcv")
 def get_ohlcv():
-    symbol   = request.args.get("symbol", "BTC-USD").upper()
-    interval = request.args.get("interval", "5m")  # 1m 5m 15m 30m
+    symbol = request.args.get("symbol", "BTC-USD").strip().upper()
+    interval = request.args.get("interval", "5m").strip().lower()
 
-    # OneView v1.4.0 — 1m data max = last 7 days on Yahoo Finance
-    period = "7d"
+    if not SYMBOL_RE.match(symbol):
+        return jsonify({"error": "Invalid symbol. Try: BTC-USD, AAPL, EURUSD=X"}), 400
+    if interval not in PERIOD_BY_INTERVAL:
+        allowed = ", ".join(PERIOD_BY_INTERVAL)
+        return jsonify({"error": f"Invalid interval. Use one of: {allowed}"}), 400
 
     try:
-        ticker = yf.Ticker(symbol)
-        df = ticker.history(period=period, interval=interval, auto_adjust=True)
+        df = yf.Ticker(symbol).history(
+            period=PERIOD_BY_INTERVAL[interval], interval=interval, auto_adjust=True
+        )
+    except Exception:
+        app.logger.exception("Yahoo Finance request failed for %s (%s)", symbol, interval)
+        return jsonify({"error": "Could not reach the market data provider. Try again shortly."}), 502
 
-        if df.empty:
-            return jsonify({"error": f"No data found for '{symbol}'. Try: BTC-USD, AAPL, EURUSD=X"}), 404
+    if not df.empty:
+        # Drop incomplete rows and the all-zero placeholder candles Yahoo
+        # occasionally emits, which would otherwise spike the chart to zero.
+        df = df.dropna(subset=OHLC)
+        df = df[(df[OHLC] != 0).any(axis=1)]
 
-        # Strip timezone for clean JSON
-        df.index = df.index.tz_localize(None) if df.index.tzinfo else df.index # type: ignore
-        df.reset_index(inplace=True)
+    if df.empty:
+        return jsonify({"error": f"No data found for '{symbol}'. Try: BTC-USD, AAPL, EURUSD=X"}), 404
 
-        date_col = "Datetime" if "Datetime" in df.columns else "Date"
+    idx = df.index
+    if interval == "1d":
+        # Daily candles: keep the exchange's calendar date.
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        dates = idx.strftime("%Y-%m-%d")
+    else:
+        # Intraday candles: send UTC; the browser converts to local time.
+        if idx.tz is not None:
+            idx = idx.tz_convert("UTC").tz_localize(None)
+        dates = idx.strftime("%Y-%m-%d %H:%M")
 
-        records = []
-        for _, row in df.iterrows():
-            open_v = round(float(row["Open"]), 4)
-            high_v = round(float(row["High"]), 4)
-            low_v = round(float(row["Low"]), 4)
-            close_v = round(float(row["Close"]), 4)
+    prices = df[OHLC].astype(float).round(4)
+    if "Volume" in df.columns:
+        volumes = df["Volume"].fillna(0).astype("int64").tolist()
+    else:
+        volumes = [0] * len(df)
 
-            # Yahoo occasionally returns placeholder intraday rows with OHLC all zero.
-            # Skip them to avoid chart drops to zero.
-            if open_v == 0 and high_v == 0 and low_v == 0 and close_v == 0:
-                continue
+    records = [
+        {"date": d, "open": o, "high": h, "low": l, "close": c, "volume": v}
+        for d, (o, h, l, c), v in zip(dates, prices.itertuples(index=False, name=None), volumes)
+    ]
 
-            records.append({
-                "date":   str(row[date_col])[:16],   # "2024-01-01 09:30"
-                "open":   open_v,
-                "high":   high_v,
-                "low":    low_v,
-                "close":  close_v,
-                "volume": int(row.get("Volume", 0) or 0),
-            })
-
-        return jsonify({
-            "symbol":   symbol,
-            "interval": interval,
-            "count":    len(records),
-            "data":     records,
-        })
-
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+    return jsonify({
+        "symbol": symbol,
+        "interval": interval,
+        "count": len(records),
+        "data": records,
+    })
 
 
 if __name__ == "__main__":

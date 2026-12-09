@@ -1,95 +1,107 @@
-# OneView — Live Intraday (Flask + Node API)
+# OneView — Live Intraday
 
-<img width="1886" height="891" alt="image" src="https://github.com/user-attachments/assets/c3827e1e-1877-4780-bb0d-0c04e2c27688" />
+A single-page dashboard that charts live stock, crypto and forex prices from Yahoo Finance and overlays SuperTrend buy/sell signals and Smart Money Concepts (BOS / CHoCH / order blocks).
 
+<img width="1886" height="891" alt="OneView screenshot" src="https://github.com/user-attachments/assets/c3827e1e-1877-4780-bb0d-0c04e2c27688" />
 
-## Quick Start (Flask)
+> **Disclaimer:** OneView is an educational tool. Market data may be delayed or inaccurate, and nothing it shows is financial advice.
+
+## Features
+
+- SuperTrend with configurable ATR period, multiplier, ATR method (Wilder RMA or SMA) and confirmation bars
+- Smart Money overlays: break of structure, change of character and unmitigated order blocks
+- Intervals from 1 minute to 1 day, with range filters (all, last day, last 24 hours)
+- Quick tickers and your own favorites list
+- Zoom and pan, optional 60-second auto-refresh, and a signal log
+- Settings and favorites are remembered in your browser's local storage
+
+## Quick start
+
+Requires Python 3.12 or newer.
+
 ```bash
 python -m venv .venv
-source .venv/Scripts/activate    # Windows PowerShell
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 python app.py
-# Open http://localhost:5000 in your browser
 ```
 
-The Flask app serves:
-- `/` -> `index.html`
-- `/styles.css` -> `styles.css`
-- `/main.js` -> `main.js`
+Open <http://localhost:5000>. Set the `PORT` environment variable to use a different port.
 
-## Node Server (server/)
+On Windows, `run_server.bat` does the same thing (it activates `.venv` if one exists):
 
-The repository includes a small Node/TypeScript API server located in the `server/` folder. To run the development server (uses `ts-node-dev`):
+```powershell
+.\run_server.bat         # port 5000
+.\run_server.bat 8000    # port 8000
+```
+
+## Project layout
+
+| Path | Purpose |
+| --- | --- |
+| `app.py` | Flask server: serves the frontend and the `/api/ohlcv` data endpoint |
+| `public/` | The frontend (`index.html`, `styles.css`, `main.js`) — plain HTML/CSS/JS, no build step |
+| `server/` | Optional Node/TypeScript server with the same API, as an alternative to Flask |
+| `client/` | Experimental React + Vite scaffold; not used by the app yet |
+| `render.yaml` | Render deployment config for the Flask server |
+
+## Alternative: Node server
+
+The Node server exposes the same API and serves the same frontend. Requires Node 18 or newer.
 
 ```bash
-# from the repo root
 npm --prefix server install
-npm --prefix server run dev
+npm --prefix server run dev      # http://localhost:4000, restarts on change
 ```
 
-Stop the server with Ctrl+C in the terminal where it's running. If the server was started in another terminal, stop that terminal first before starting a new instance to avoid port conflicts (the server listens on port 4000 by default).
+For a production-style run:
 
-The Node server also serves static files from the repo root, so the split frontend (`index.html`, `styles.css`, `main.js`) works at `http://localhost:4000`.
-
-## Frontend Features
-
-The UI is now split into separate files for easier maintenance:
-- `index.html` (structure)
-- `styles.css` (styling)
-- `main.js` (logic)
-
-### Usability Improvements
-- Indicator help tooltips with plain-language examples (ATR period, multiplier, ATR method, confirm bars).
-- Grouped controls with a dedicated **Filters** section.
-- Range filter options: `All`, `Last Day`, and `Last 24 Hours`.
-- Right-side quick ticker panel (click ticker to fetch + run immediately).
-- Custom favorites with add/remove support.
-- Persistent user preferences (symbol, interval, filters, indicator settings, toggles) via local storage.
-- Updated typography for easier reading.
-
-## Deploy (Render)
-1. Push this folder to a GitHub repo.
-2. Create a new Web Service on render.com and point it to the repo.
-3. Render will detect `render.yaml` and build the service.
-
-> Note: Free Render instances sleep after inactivity. First request after idle can take ~30s.
-
-## Supported Symbols
-- Crypto: `BTC-USD`, `ETH-USD`, etc.
-- Stocks: `AAPL`, `TSLA`, `NVDA`, etc.
-- Forex: `EURUSD=X`, `GBPUSD=X`, etc.
+```bash
+npm --prefix server run build
+npm --prefix server start
+```
 
 ## API
+
+```
 GET /api/ohlcv?symbol=BTC-USD&interval=5m
+```
 
-- `symbol` — Yahoo Finance ticker (default: `BTC-USD`)
-- `interval` — `1m` | `5m` | `15m` | `30m` | `1d` (default: `5m`)
-- The API returns the most recent data (1m data is limited to ~7 days by Yahoo)
+| Parameter | Values | Default |
+| --- | --- | --- |
+| `symbol` | Any Yahoo Finance ticker, e.g. `AAPL`, `BTC-USD`, `EURUSD=X` | `BTC-USD` |
+| `interval` | `1m`, `5m`, `15m`, `30m`, `1d` | `5m` |
 
-## Notes
-- The web UI (`index.html`) renders signals (BUY/SELL) aligned to candle indices. A previous issue where arrows clustered at the left edge was fixed by aligning signal datasets to the chart's category labels.
-- Timestamp values come from Yahoo Finance and may reflect exchange timezones (stocks) or UTC (crypto). The UI displays the timestamps received from the API.
+Intraday intervals return the last 7 days; `1d` returns the last year.
+
+```json
+{
+  "symbol": "BTC-USD",
+  "interval": "5m",
+  "count": 1793,
+  "data": [
+    { "date": "2026-12-02 00:00", "open": 58894.2, "high": 58913.5, "low": 58867.0, "close": 58870.08, "volume": 0 }
+  ]
+}
+```
+
+- Intraday `date` values are UTC (`YYYY-MM-DD HH:MM`); the browser converts them to your local time.
+- Daily `date` values are the exchange's calendar date (`YYYY-MM-DD`).
+- Errors return `{ "error": "..." }` with status 400 (bad parameters), 404 (no data for the symbol) or 502 (Yahoo Finance unreachable).
+
+`GET /api/health` returns `{ "status": "ok" }`.
+
+## Deploy to Render
+
+1. Fork or push this repository to GitHub.
+2. In Render, create a new **Blueprint** and point it at the repository.
+3. Render reads `render.yaml`, installs the requirements and starts the app with gunicorn.
+
+Free Render instances sleep after inactivity, so the first request after idle can take around 30 seconds.
 
 ## Troubleshooting
 
-- If port `4000` is in use, stop the process using it before starting the Node server.
-- If the page loads without styles or scripts, verify `styles.css` and `main.js` are reachable from your chosen server.
-- If no candles appear after filtering, switch range to `All` and try again.
-
-## Run server (Windows)
-
-A convenience batch file `run_server.bat` was added to start the Flask app from the repository root. It will try to activate a `.venv` in the repo root or `indicator_prototype` if present.
-
-Usage:
-
-```powershell
-.\run_server.bat         # starts on port 5000
-.\run_server.bat 8000    # start on port 8000
-```
-
-If you prefer to activate your virtual environment manually, run:
-
-```powershell
-& .venv\Scripts\Activate.ps1
-python app.py
-```
+- **"Could not reach the market data provider"** — Yahoo Finance rate-limits or occasionally blocks requests, especially from cloud hosts. Wait a moment and retry; upgrading `yfinance` (`pip install -U yfinance`) fixes most persistent failures.
+- **"No data found"** — check the ticker on [finance.yahoo.com](https://finance.yahoo.com). Crypto needs a `-USD` suffix and forex needs `=X`.
+- **"No candles left after filter"** — set **Range** back to `All`.
+- **Port already in use** — stop the other process or pick another port with `PORT`.

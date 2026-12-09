@@ -1,4 +1,4 @@
-﻿# Byte-compiled / optimized / DLL files
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
 *$py.class
@@ -63,3 +63,8 @@ Thumbs.db
 # Environment variables
 .env
 .env.local
+
+# Node
+node_modules/
+dist/
+npm-debug.log*

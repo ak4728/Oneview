@@ -2,113 +2,88 @@ import express from 'express'
 import cors from 'cors'
 import path from 'path'
 import YahooFinance from 'yahoo-finance2'
+
 const yahooFinance = new YahooFinance()
 
+const PUBLIC_DIR = path.resolve(__dirname, '..', '..', 'public')
+const DAY_MS = 24 * 60 * 60 * 1000
+
+// Yahoo only serves ~7 days of 1m data; daily candles need a longer window
+// so the indicators have enough history to warm up.
+const LOOKBACK_DAYS = { '1m': 7, '5m': 7, '15m': 7, '30m': 7, '1d': 365 } as const
+type Interval = keyof typeof LOOKBACK_DAYS
+const SYMBOL_RE = /^[A-Z0-9.\-=^]{1,20}$/
+
+function isInterval(value: string): value is Interval {
+  return Object.prototype.hasOwnProperty.call(LOOKBACK_DAYS, value)
+}
+
+const round4 = (n: number) => Number(n.toFixed(4))
+
 const app = express()
-app.use(cors())
-app.use(express.json())
-app.use(express.static(path.resolve(__dirname, '..', '..')))
+app.use('/api', cors())
+app.use(express.static(PUBLIC_DIR))
 
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' })
 })
 
-function periodToDateRange(period: string): { start: Date; end: Date } {
-  const end = new Date()
-  const start = new Date()
-  const match = /^([0-9]+)([dDwWmMyY])$/.exec(period)
-
-  if (!match) {
-    start.setDate(end.getDate() - 7)
-    return { start, end }
-  }
-
-  const n = parseInt(match[1], 10)
-  const unit = match[2].toLowerCase()
-
-  switch (unit) {
-    case 'd':
-      start.setDate(end.getDate() - n)
-      break
-    case 'w':
-      start.setDate(end.getDate() - n * 7)
-      break
-    case 'm':
-      start.setMonth(end.getMonth() - n)
-      break
-    case 'y':
-      start.setFullYear(end.getFullYear() - n)
-      break
-    default:
-      start.setDate(end.getDate() - 7)
-  }
-
-  return { start, end }
-}
-
 app.get('/api/ohlcv', async (req, res) => {
-  const symbol = (req.query.symbol as string || 'BTC-USD').toUpperCase()
-  const interval = (req.query.interval as string) || '5m'
+  const symbol = String(req.query.symbol ?? 'BTC-USD').trim().toUpperCase()
+  const interval = String(req.query.interval ?? '5m').trim().toLowerCase()
 
-  // OneView v1.4.0 — 1m data max = last 7 days on Yahoo Finance
-  const period = '7d'
-
-  try {
-      // Decide between intraday (minute) and historical endpoints
-      let result: any[]
-      const { start, end } = periodToDateRange(period)
-      const minuteInterval = /\d+m$/.test(interval)
-      if (minuteInterval) {
-        // Use chart endpoint for intraday data: provide explicit period1/period2
-        const chartOptions = { period1: start.toISOString(), period2: end.toISOString(), interval }
-        const chart = await (yahooFinance as any).chart(symbol, chartOptions)
-        // yahoo-finance2 v3 chart() returns normalized rows in `quotes`
-        result = Array.isArray(chart?.quotes) ? chart.quotes : []
-      } else {
-        // For daily/weekly/monthly data, pass explicit period1/period2 to historical
-        const histOptions = { period1: start.toISOString(), period2: end.toISOString(), interval }
-        result = await (yahooFinance as any).historical(symbol, histOptions)
-      }
-
-    if (!result || (Array.isArray(result) && result.length === 0)) {
-      return res.status(404).json({ error: `No data found for '${symbol}'. Try: BTC-USD, AAPL, EURUSD=X` })
-    }
-
-    const records = (result as any[])
-      .map((row) => {
-      const dateObj = row.date || row.datetime || row.Datetime || row.timestamp
-      const dateStr = dateObj ? new Date(dateObj).toISOString().replace('T', ' ').slice(0, 16) : ''
-      return {
-        date: dateStr,
-        open: row.open !== undefined ? Number(Number(row.open).toFixed(4)) : null,
-        high: row.high !== undefined ? Number(Number(row.high).toFixed(4)) : null,
-        low: row.low !== undefined ? Number(Number(row.low).toFixed(4)) : null,
-        close: row.close !== undefined ? Number(Number(row.close).toFixed(4)) : null,
-        volume: row.volume !== undefined ? parseInt(String(row.volume || 0), 10) : 0,
-      }
-    })
-      // Yahoo occasionally emits placeholder intraday rows with OHLC all zero.
-      // Remove those to prevent chart spikes to zero.
-      .filter((r) => {
-        if (r.open === null || r.high === null || r.low === null || r.close === null) return false
-        return !(r.open === 0 && r.high === 0 && r.low === 0 && r.close === 0)
-      })
-
-    return res.json({ symbol, interval, count: records.length, data: records })
-  } catch (err: any) {
-    // eslint-disable-next-line no-console
-    console.error(err)
-    return res.status(500).json({ error: String(err?.message || err) })
+  if (!SYMBOL_RE.test(symbol)) {
+    return res.status(400).json({ error: 'Invalid symbol. Try: BTC-USD, AAPL, EURUSD=X' })
   }
+  if (!isInterval(interval)) {
+    return res.status(400).json({ error: `Invalid interval. Use one of: ${Object.keys(LOOKBACK_DAYS).join(', ')}` })
+  }
+
+  const period2 = new Date()
+  const period1 = new Date(period2.getTime() - LOOKBACK_DAYS[interval] * DAY_MS)
+
+  let chart
+  try {
+    chart = await yahooFinance.chart(symbol, { period1, period2, interval, includePrePost: false })
+  } catch (err) {
+    console.error(`Yahoo Finance request failed for ${symbol} (${interval})`, err)
+    const notFound = /no data found|not found|delisted/i.test(String((err as Error)?.message ?? ''))
+    return notFound
+      ? res.status(404).json({ error: `No data found for '${symbol}'. Try: BTC-USD, AAPL, EURUSD=X` })
+      : res.status(502).json({ error: 'Could not reach the market data provider. Try again shortly.' })
+  }
+
+  // Daily candles keep the exchange's calendar date; intraday candles are
+  // sent as UTC and converted to local time in the browser.
+  const daily = interval === '1d'
+  const offsetMs = daily ? (chart.meta?.gmtoffset ?? 0) * 1000 : 0
+
+  const records = []
+  for (const row of chart.quotes ?? []) {
+    const { open, high, low, close } = row
+    if (open == null || high == null || low == null || close == null) continue
+    // Yahoo occasionally emits placeholder rows with OHLC all zero.
+    if (open === 0 && high === 0 && low === 0 && close === 0) continue
+
+    const iso = new Date(row.date.getTime() + offsetMs).toISOString()
+    records.push({
+      date: daily ? iso.slice(0, 10) : iso.replace('T', ' ').slice(0, 16),
+      open: round4(open),
+      high: round4(high),
+      low: round4(low),
+      close: round4(close),
+      volume: Math.trunc(row.volume ?? 0),
+    })
+  }
+
+  if (!records.length) {
+    return res.status(404).json({ error: `No data found for '${symbol}'. Try: BTC-USD, AAPL, EURUSD=X` })
+  }
+
+  return res.json({ symbol, interval, count: records.length, data: records })
 })
 
-// Serve the existing index.html from the repo root
-app.get('/', (_req, res) => {
-  res.sendFile(path.resolve(__dirname, '..', '..', 'index.html'))
-})
-
-const port = process.env.PORT || 4000
+const port = Number(process.env.PORT) || 4000
 app.listen(port, () => {
-  // eslint-disable-next-line no-console
-  console.log(`Server running on ${port}`)
+  console.log(`OneView server running on http://localhost:${port}`)
 })
