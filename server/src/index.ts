@@ -18,7 +18,7 @@ function isInterval(value: string): value is Interval {
   return Object.prototype.hasOwnProperty.call(LOOKBACK_DAYS, value)
 }
 
-const round4 = (n: number) => Number(n.toFixed(4))
+const round6 = (n: number) => Number(n.toFixed(6))
 
 const app = express()
 app.use('/api', cors())
@@ -68,10 +68,10 @@ app.get('/api/ohlcv', async (req, res) => {
     const iso = new Date(row.date.getTime() + offsetMs).toISOString()
     records.push({
       date: daily ? iso.slice(0, 10) : iso.replace('T', ' ').slice(0, 16),
-      open: round4(open),
-      high: round4(high),
-      low: round4(low),
-      close: round4(close),
+      open: round6(open),
+      high: round6(high),
+      low: round6(low),
+      close: round6(close),
       volume: Math.trunc(row.volume ?? 0),
     })
   }

@@ -2,14 +2,20 @@ const API_BASE = "";
 const PREFS_KEY = "oneview.preferences.v1";
 const FAV_KEY = "oneview.favorites.v1";
 const LOG_COLLAPSED_KEY = "oneview.signalLogCollapsed.v1";
+const THEME_KEY = "oneview.theme.v1";
 const PREDEFINED_TICKERS = [
   "BTC-USD", "ETH-USD", "SOL-USD", "AAPL", "TSLA", "NVDA", "MSFT", "EURUSD=X"
 ];
 const CONFIRM_DEFAULTS = { "1m": 10, "5m": 5, "15m": 4, "30m": 3, "1d": 2 };
+const INTERVAL_LABELS = { "1m": "1-minute", "5m": "5-minute", "15m": "15-minute", "30m": "30-minute", "1d": "Daily" };
 const SYMBOL_RE = /^[A-Z0-9.\-=^]{1,20}$/;
 const AUTO_REFRESH_SECS = 60;
+const DEFAULT_VISIBLE = 160;   // most candles shown when a dataset first loads
+const MIN_CANDLE_STEP = 4;     // px per candle below which candles fall back to a line
 
 let myChart = null;
+let chartState = null;    // what the chart plugin draws from
+let hoverIdx = null;      // candle under the crosshair, or null
 let countdown = 0;
 let countdownInterval = null;
 let fetchSeq = 0;
@@ -24,6 +30,25 @@ let isSignalLogCollapsed = true;
 
 function $(id) { return document.getElementById(id); }
 
+function getRadio(name) {
+  return document.querySelector(`input[name="${name}"]:checked`)?.value;
+}
+
+function setRadio(name, value) {
+  for (const el of document.querySelectorAll(`input[name="${name}"]`)) {
+    if (el.value === value) el.checked = true;
+  }
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+/* ── Storage ──────────────────────────────────────────────────────────── */
+
 function loadJSON(key, fallback) {
   try {
     const raw = localStorage.getItem(key);
@@ -37,35 +62,16 @@ function saveJSON(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
 }
 
-function loadSignalLogCollapsed() {
-  const value = loadJSON(LOG_COLLAPSED_KEY, true);
-  return typeof value === "boolean" ? value : true;
-}
-
-function setSignalLogCollapsed(collapsed) {
-  isSignalLogCollapsed = Boolean(collapsed);
-  const tableScroll = $("tableScroll");
-  const btn = $("toggleSignalLogBtn");
-  if (!tableScroll || !btn) return;
-
-  tableScroll.style.display = isSignalLogCollapsed ? "none" : "block";
-  btn.textContent = isSignalLogCollapsed ? "Show" : "Hide";
-  saveJSON(LOG_COLLAPSED_KEY, isSignalLogCollapsed);
-}
-
-function toggleSignalLog() {
-  setSignalLogCollapsed(!isSignalLogCollapsed);
-}
-
 function getPreferences() {
   return {
     symbol: $("symbolInput").value.trim().toUpperCase() || "BTC-USD",
-    interval: $("intervalSelect").value,
+    interval: getRadio("interval"),
+    rangeFilter: getRadio("range"),
+    chartType: getRadio("chartType"),
     atrPeriod: $("atrPeriod").value,
     multiplier: $("multiplier").value,
     atrMethod: $("atrMethod").value,
     confirmBars: $("confirmBars").value,
-    rangeFilter: $("rangeFilter").value,
     showSignals: $("showSignals").checked,
     highlighting: $("highlighting").checked,
     smcEnabled: $("smcEnabled").checked,
@@ -81,27 +87,26 @@ function applyPreferences() {
   const prefs = loadJSON(PREFS_KEY, null);
   if (!prefs) return;
   if (prefs.symbol) $("symbolInput").value = prefs.symbol;
-  if (prefs.interval) $("intervalSelect").value = prefs.interval;
+  if (prefs.interval) setRadio("interval", prefs.interval);
+  if (prefs.rangeFilter) setRadio("range", prefs.rangeFilter);
+  if (prefs.chartType) setRadio("chartType", prefs.chartType);
   if (prefs.atrPeriod) $("atrPeriod").value = prefs.atrPeriod;
   if (prefs.multiplier) $("multiplier").value = prefs.multiplier;
   if (prefs.atrMethod) $("atrMethod").value = prefs.atrMethod;
   if (prefs.confirmBars) $("confirmBars").value = prefs.confirmBars;
-  if (prefs.rangeFilter) $("rangeFilter").value = prefs.rangeFilter;
-
-  if (typeof prefs.showSignals === "boolean") $("showSignals").checked = prefs.showSignals;
-  if (typeof prefs.highlighting === "boolean") $("highlighting").checked = prefs.highlighting;
-  if (typeof prefs.smcEnabled === "boolean") $("smcEnabled").checked = prefs.smcEnabled;
-  if (typeof prefs.smcBosChoch === "boolean") $("smcBosChoch").checked = prefs.smcBosChoch;
-  if (typeof prefs.smcOrderBlocks === "boolean") $("smcOrderBlocks").checked = prefs.smcOrderBlocks;
   if (prefs.smcOBCount) $("smcOBCount").value = prefs.smcOBCount;
   if (prefs.smcSwingLen) $("smcSwingLen").value = prefs.smcSwingLen;
 
-  if (typeof prefs.autoRefresh === "boolean") $("autoRefresh").checked = prefs.autoRefresh;
+  for (const id of ["showSignals", "highlighting", "smcEnabled", "smcBosChoch", "smcOrderBlocks", "autoRefresh"]) {
+    if (typeof prefs[id] === "boolean") $(id).checked = prefs[id];
+  }
 }
 
 function persistPreferences() {
   saveJSON(PREFS_KEY, getPreferences());
 }
+
+/* ── Watchlist ────────────────────────────────────────────────────────── */
 
 function normalizeFavorites(list) {
   if (!Array.isArray(list)) return [];
@@ -131,29 +136,30 @@ function addFavorite(symbol) {
 }
 
 function removeFavorite(symbol) {
-  const favorites = getFavorites().filter(s => s !== symbol);
-  setFavorites(favorites);
+  setFavorites(getFavorites().filter(s => s !== symbol));
 }
 
 function clickTicker(symbol) {
   $("symbolInput").value = symbol;
-  persistPreferences();
   fetchAndRun();
 }
 
 function makeButton(className, text, onClick) {
-  const btn = document.createElement("button");
+  const btn = el("button", className, text);
   btn.type = "button";
-  btn.className = className;
-  btn.textContent = text;
   btn.addEventListener("click", onClick);
   return btn;
 }
 
+function activeSymbol() {
+  return lastMeta?.symbol || $("symbolInput").value.trim().toUpperCase();
+}
+
 function renderPredefinedTickers() {
-  $("predefinedTickerList").replaceChildren(
-    ...PREDEFINED_TICKERS.map(symbol => makeButton("ticker-chip", symbol, () => clickTicker(symbol)))
-  );
+  const active = activeSymbol();
+  $("predefinedTickerList").replaceChildren(...PREDEFINED_TICKERS.map(symbol => (
+    makeButton("ticker-chip" + (symbol === active ? " active" : ""), symbol, () => clickTicker(symbol))
+  )));
 }
 
 // Built with DOM nodes (not innerHTML) because favorites are user-typed text.
@@ -161,16 +167,13 @@ function renderFavoriteTickers() {
   const host = $("favoriteTickerList");
   const favorites = getFavorites();
   if (!favorites.length) {
-    const empty = document.createElement("span");
-    empty.className = "status-text";
-    empty.textContent = "No custom favorites yet.";
-    host.replaceChildren(empty);
+    host.replaceChildren(el("span", "empty-note", "No favorites yet."));
     return;
   }
 
+  const active = activeSymbol();
   host.replaceChildren(...favorites.map(symbol => {
-    const chip = document.createElement("span");
-    chip.className = "ticker-chip favorite-chip";
+    const chip = el("span", "ticker-chip favorite-chip" + (symbol === active ? " active" : ""));
     const remove = makeButton("chip-remove", "×", () => removeFavorite(symbol));
     remove.title = `Remove ${symbol}`;
     remove.setAttribute("aria-label", `Remove ${symbol} from favorites`);
@@ -179,20 +182,41 @@ function renderFavoriteTickers() {
   }));
 }
 
+/* ── Status & small UI state ──────────────────────────────────────────── */
+
 function setStatus(msg, type = "ok") {
-  $("statusRow").style.display = "flex";
-  $("statusDot").className = "dot" + (type === "loading" ? " loading" : type === "error" ? " error" : "");
+  $("statusRow").className = "status" + (type === "ok" ? "" : ` ${type}`);
   $("statusText").textContent = msg;
 }
 
-function showLoading(show) {
-  $("loading-overlay").style.display = show ? "flex" : "none";
-  $("chartWrap").style.display = "block";
+function setLoading(on) {
+  $("mainColumn").classList.toggle("is-loading", on);
+  $("refreshBtn").disabled = on;
+}
+
+function showEmpty(message) {
+  $("chartEmpty").textContent = message || "";
+  $("chartEmpty").style.display = message ? "grid" : "none";
+}
+
+function loadSignalLogCollapsed() {
+  const value = loadJSON(LOG_COLLAPSED_KEY, true);
+  return typeof value === "boolean" ? value : true;
+}
+
+function setSignalLogCollapsed(collapsed) {
+  isSignalLogCollapsed = Boolean(collapsed);
+  $("tableScroll").style.display = isSignalLogCollapsed ? "none" : "block";
+  $("toggleSignalLogBtn").textContent = isSignalLogCollapsed ? "Show" : "Hide";
+  $("toggleSignalLogBtn").setAttribute("aria-expanded", String(!isSignalLogCollapsed));
+  saveJSON(LOG_COLLAPSED_KEY, isSignalLogCollapsed);
 }
 
 function autoConfirmBars(interval) {
   $("confirmBars").value = CONFIRM_DEFAULTS[interval] || 5;
 }
+
+/* ── Dates & numbers ──────────────────────────────────────────────────── */
 
 // The API sends intraday candles as UTC "YYYY-MM-DD HH:MM" and daily candles
 // as a bare exchange calendar date "YYYY-MM-DD". Daily dates must be rendered
@@ -211,45 +235,36 @@ function parseDate(dateStr) {
   return new Date(hasZone ? isoLike : `${isoLike}Z`);
 }
 
-function formatLocalDay(dateStr) {
-  const dt = parseDate(dateStr);
-  if (Number.isNaN(dt.getTime())) return String(dateStr || "").slice(0, 10);
-  return dt.toLocaleDateString([], {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    timeZone: isDateOnly(dateStr) ? "UTC" : undefined,
-  });
-}
-
-function formatLocalDateTime(dateStr) {
-  if (isDateOnly(dateStr)) return formatLocalDay(dateStr);
+function formatDate(dateStr, options) {
   const dt = parseDate(dateStr);
   if (Number.isNaN(dt.getTime())) return String(dateStr || "");
-  return dt.toLocaleString([], {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const dateOnly = isDateOnly(dateStr);
+  const opts = { ...options, timeZone: dateOnly ? "UTC" : undefined };
+  if (dateOnly) { delete opts.hour; delete opts.minute; }
+  return dt.toLocaleString([], opts);
 }
 
-function formatChartLabel(dateStr) {
-  const dt = parseDate(dateStr);
-  if (Number.isNaN(dt.getTime())) return String(dateStr || "");
+const formatLocalDay = d => formatDate(d, { year: "numeric", month: "2-digit", day: "2-digit" });
+const formatShortDay = d => formatDate(d, { month: "short", day: "numeric" });
+const formatTime = d => formatDate(d, { hour: "numeric", minute: "2-digit" });
+const formatLocalDateTime = d => formatDate(d, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
-  if (isDateOnly(dateStr)) {
-    return dt.toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" });
-  }
+// Decimal places that suit the instrument: 2 for stocks and large crypto,
+// more for forex and sub-dollar coins.
+function priceDecimals(price) {
+  const p = Math.abs(price);
+  if (p >= 50) return 2;
+  if (p >= 1) return 4;
+  return 6;
+}
 
-  // Intraday data spans several days, so the label needs the day as well.
-  return dt.toLocaleString([], {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+function fmtPrice(value, decimals) {
+  if (!Number.isFinite(value)) return "—";
+  return value.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+}
+
+function fmtPct(value) {
+  return (value >= 0 ? "+" : "−") + Math.abs(value).toFixed(2) + "%";
 }
 
 function applyRangeFilter(candles, mode) {
@@ -269,6 +284,8 @@ function applyRangeFilter(candles, mode) {
 
   return candles;
 }
+
+/* ── Indicators ───────────────────────────────────────────────────────── */
 
 function calcTR(c) {
   return c.map((d, i) => {
@@ -358,7 +375,7 @@ function extractSignals(candles, result) {
       consecutiveCount++;
     }
 
-    // Checked on the flip bar too, so "Confirm Bars = 1" signals immediately.
+    // Checked on the flip bar too, so "Confirm bars = 1" signals immediately.
     if (inFlip && consecutiveCount >= confirmBars) {
       signals.push({
         i,
@@ -463,249 +480,541 @@ function calcSMC(candles) {
   };
 }
 
-function renderChart(candles, result, signals, showSig, smcData, keepView = false) {
-  const labels = candles.map(c => formatChartLabel(c.date));
-  const closes = candles.map(c => c.close);
-  const highlighting = $("highlighting").checked;
+/* ── Chart ────────────────────────────────────────────────────────────────
+   Chart.js supplies the scales, zoom/pan and events. Everything inside the
+   plot (candles, SuperTrend, markers, overlays, crosshair) is drawn by the
+   plugin below so it can follow the page theme and the visible window. */
 
-  const stUp = result.st.map((v, i) => result.trend[i] === 1 ? v : null);
-  const stDn = result.st.map((v, i) => result.trend[i] === -1 ? v : null);
-
-  const bgPlugin = {
-    id: "trendBg",
-    beforeDraw(chart) {
-      if (!highlighting) return;
-      const { ctx, chartArea: { right, top, bottom }, scales } = chart;
-      for (let i = 0; i < candles.length; i++) {
-        const x0 = scales.x.getPixelForValue(i);
-        const x1 = i + 1 < candles.length ? scales.x.getPixelForValue(i + 1) : right;
-        ctx.fillStyle = result.trend[i] === 1 ? "rgba(45,223,132,0.04)" : "rgba(255,90,103,0.04)";
-        ctx.fillRect(x0, top, x1 - x0, bottom - top);
-      }
-    }
+function themeColors() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = name => cs.getPropertyValue(name).trim();
+  return {
+    up: v("--up"), down: v("--down"), accent: v("--accent"),
+    text: v("--text"), text2: v("--text-2"), text3: v("--text-3"),
+    grid: v("--grid"), surface: v("--surface"), font: v("--font"),
   };
+}
 
-  const datasets = [
-    { label: "Close", data: closes, borderColor: "#dce7f5", borderWidth: 1.5, pointRadius: 0, tension: 0, order: 3 },
-    { label: "ST Up", data: stUp, borderColor: "#2ddf84", borderWidth: 2, pointRadius: 0, spanGaps: false, tension: 0, order: 2 },
-    { label: "ST Down", data: stDn, borderColor: "#ff5a67", borderWidth: 2, pointRadius: 0, spanGaps: false, tension: 0, order: 2 },
-  ];
+function visibleRange(chart) {
+  const n = chartState.candles.length;
+  const { min, max } = chart.scales.x;
+  return [Math.max(0, Math.floor(min)), Math.min(n - 1, Math.ceil(max))];
+}
 
-  if (showSig) {
-    const buyData = new Array(candles.length).fill(null);
-    const sellData = new Array(candles.length).fill(null);
-
-    signals.forEach(s => {
-      if (s.type === "BUY") buyData[s.i] = s.close * 0.997;
-      if (s.type === "SELL") sellData[s.i] = s.close * 1.003;
-    });
-
-    datasets.push({
-      label: "BUY", showLine: false, order: 1, data: buyData,
-      borderColor: "#2ddf84", backgroundColor: "#2ddf84", pointStyle: "triangle", pointRadius: 9,
-    });
-
-    datasets.push({
-      label: "SELL", showLine: false, order: 1, data: sellData,
-      borderColor: "#ff5a67", backgroundColor: "#ff5a67", pointStyle: "triangle", pointRadius: 9, rotation: 180,
-    });
+// Fit the price axis to what is on screen, so zooming in never leaves the
+// candles squashed into a sliver of the plot.
+function fitY(chart) {
+  const { candles, result, hasTrend } = chartState;
+  const [a, b] = visibleRange(chart);
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = a; i <= b; i++) {
+    lo = Math.min(lo, candles[i].low);
+    hi = Math.max(hi, candles[i].high);
+    const st = result.st[i];
+    if (hasTrend && Number.isFinite(st)) {
+      lo = Math.min(lo, st);
+      hi = Math.max(hi, st);
+    }
   }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return;
+  const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.01 || 1;
+  chart.options.scales.y.min = lo - pad;
+  chart.options.scales.y.max = hi + pad;
+}
 
-  const signalLabelsPlugin = {
-    id: "signalLabels",
-    afterDatasetsDraw(chart) {
-      if (!showSig) return;
-      const { ctx, scales } = chart;
-      ctx.save();
-      ctx.font = "bold 10px 'Atkinson Hyperlegible Next', sans-serif";
+function onViewChange({ chart }) {
+  fitY(chart);
+  chart.update("none");
+}
+
+// Latest candles, as many as fit at a readable candle width.
+function defaultView(n) {
+  const width = $("priceChart").clientWidth || 900;
+  const visible = Math.max(40, Math.min(DEFAULT_VISIBLE, Math.floor(width / 7)));
+  return { min: Math.max(0, n - visible), max: n - 1 };
+}
+
+function setView(view) {
+  if (!myChart) return;
+  const n = chartState.candles.length;
+  const min = Math.max(0, Math.min(view.min, n - 2));
+  const max = Math.max(min + 1, Math.min(view.max, n - 1));
+  if (min <= 0 && max >= n - 1) myChart.resetZoom("none");
+  else myChart.zoomScale("x", { min, max }, "none");
+  onViewChange({ chart: myChart });
+}
+
+function triangle(ctx, x, y, r, pointsUp) {
+  const d = pointsUp ? -1 : 1;
+  ctx.beginPath();
+  ctx.moveTo(x, y + d * r);
+  ctx.lineTo(x - r, y - d * r * 0.8);
+  ctx.lineTo(x + r, y - d * r * 0.8);
+  ctx.closePath();
+}
+
+const plotPlugin = {
+  id: "oneviewPlot",
+  afterDatasetsDraw(chart) {
+    if (!chartState) return;
+    const { candles, result, signals, smcData, hasTrend, decimals } = chartState;
+    const { ctx, chartArea: { left, right, top, bottom }, scales: { x, y } } = chart;
+    const T = themeColors();
+    const n = candles.length;
+    const [a, b] = visibleRange(chart);
+    const step = n > 1 ? x.getPixelForValue(1) - x.getPixelForValue(0) : right - left;
+    const px = i => x.getPixelForValue(i);
+    const py = v => y.getPixelForValue(v);
+    const asCandles = getRadio("chartType") === "candles" && step >= MIN_CANDLE_STEP;
+    const smcOn = smcData && $("smcEnabled").checked;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, right - left, bottom - top);
+    ctx.clip();
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    // Order blocks: a soft zone from the block's candle to the right edge.
+    if (smcOn && $("smcOrderBlocks").checked) {
+      for (const ob of smcData.orderBlocks) {
+        const x0 = Math.max(left, px(ob.i) - step / 2);
+        const yHi = py(ob.high);
+        const h = Math.max(2, py(ob.low) - yHi);
+        const color = ob.bias === "bull" ? T.up : T.down;
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.11;
+        ctx.fillRect(x0, yHi, right - x0, h);
+        ctx.globalAlpha = 0.45;
+        ctx.fillRect(x0, yHi, right - x0, 1);
+        ctx.fillRect(x0, yHi + h - 1, right - x0, 1);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // Price: candles when there is room for them, otherwise a line.
+    if (asCandles) {
+      const bodyW = Math.max(1, Math.min(15, Math.floor(step * 0.7)));
+      for (let i = a; i <= b; i++) {
+        const c = candles[i];
+        const cx = Math.round(px(i));
+        const yO = py(c.open);
+        const yC = py(c.close);
+        ctx.fillStyle = c.close >= c.open ? T.up : T.down;
+        ctx.fillRect(cx, py(c.high), 1, Math.max(1, py(c.low) - py(c.high)));
+        ctx.fillRect(cx - Math.floor(bodyW / 2), Math.min(yO, yC), bodyW, Math.max(1, Math.abs(yC - yO)));
+      }
+    } else {
+      ctx.beginPath();
+      for (let i = a; i <= b; i++) {
+        if (i === a) ctx.moveTo(px(i), py(candles[i].close));
+        else ctx.lineTo(px(i), py(candles[i].close));
+      }
+      ctx.strokeStyle = T.accent;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const wash = ctx.createLinearGradient(0, top, 0, bottom);
+      wash.addColorStop(0, T.accent);
+      wash.addColorStop(1, "transparent");
+      ctx.lineTo(px(b), bottom);
+      ctx.lineTo(px(a), bottom);
+      ctx.closePath();
+      ctx.globalAlpha = 0.13;
+      ctx.fillStyle = wash;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // SuperTrend: one stroke per trend run, coloured by direction.
+    if (hasTrend) {
+      ctx.lineWidth = 2;
+      let runStart = -1;
+      const flush = end => {
+        if (runStart < 0) return;
+        ctx.beginPath();
+        for (let i = runStart; i <= end; i++) {
+          if (i === runStart) ctx.moveTo(px(i), py(result.st[i]));
+          else ctx.lineTo(px(i), py(result.st[i]));
+        }
+        ctx.strokeStyle = result.trend[runStart] === 1 ? T.up : T.down;
+        ctx.stroke();
+        runStart = -1;
+      };
+      for (let i = Math.max(0, a - 1); i <= Math.min(n - 1, b + 1); i++) {
+        const ok = Number.isFinite(result.st[i]);
+        if (runStart >= 0 && (!ok || result.trend[i] !== result.trend[runStart])) flush(i - 1);
+        if (ok && runStart < 0) runStart = i;
+      }
+      flush(Math.min(n - 1, b + 1));
+    }
+
+    // Market structure: a level line from the swing to the candle that broke
+    // it. The label is placed only where it fits without touching another.
+    if (smcOn && $("smcBosChoch").checked) {
+      ctx.font = `600 10px ${T.font}`;
       ctx.textBaseline = "middle";
+      ctx.textAlign = "center";
+      const placed = [];
+      for (const s of smcData.structures) {
+        if (s.i < a || s.fromI > b) continue;
+        const x0 = px(s.fromI);
+        const x1 = px(s.i);
+        const yL = py(s.level);
+        const bull = s.bias === "bull";
+        ctx.strokeStyle = bull ? T.up : T.down;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash(s.type === "CHoCH" ? [4, 4] : []);
+        ctx.beginPath();
+        ctx.moveTo(x0, yL);
+        ctx.lineTo(x1, yL);
+        ctx.stroke();
+        ctx.setLineDash([]);
 
-      signals.forEach(s => {
-        const xPos = scales.x.getPixelForValue(s.i);
-        const yVal = s.type === "BUY" ? s.close * 0.997 : s.close * 1.003;
-        const yPos = scales.y.getPixelForValue(yVal);
-        ctx.fillStyle = s.type === "BUY" ? "#2ddf84" : "#ff5a67";
-        ctx.fillText(s.type === "BUY" ? "Buy" : "Sell", xPos + 10, yPos);
-      });
-
-      ctx.restore();
+        // Centre the label on the visible part of the line.
+        const vx0 = Math.max(x0, left);
+        const vx1 = Math.min(x1, right);
+        const w = ctx.measureText(s.type).width;
+        if (vx1 - vx0 < w + 10) continue;
+        const box = { x: (vx0 + vx1) / 2 - w / 2, y: (bull ? yL - 9 : yL + 9) - 6, w, h: 12 };
+        if (placed.some(p => box.x < p.x + p.w + 4 && box.x + box.w + 4 > p.x && box.y < p.y + p.h && box.y + box.h > p.y)) continue;
+        placed.push(box);
+        ctx.fillStyle = T.text2;
+        ctx.fillText(s.type, box.x + w / 2, box.y + 6);
+      }
     }
-  };
 
-  const smcPlugin = {
-    id: "smcOverlay",
-    afterDraw(chart) {
-      if (!smcData || !$("smcEnabled").checked) return;
-      const showBosChoch = $("smcBosChoch").checked;
-      const showOB = $("smcOrderBlocks").checked;
-      const { ctx, chartArea: { right, top, bottom }, scales } = chart;
+    // Last price: a dotted level line.
+    const last = candles[n - 1];
+    const yLast = py(last.close);
+    ctx.strokeStyle = T.text3;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([1, 4]);
+    ctx.beginPath();
+    ctx.moveTo(left, Math.round(yLast) + 0.5);
+    ctx.lineTo(right, Math.round(yLast) + 0.5);
+    ctx.stroke();
+    ctx.setLineDash([]);
 
+    // Signals: triangles below (buy) or above (sell) the candle, ringed in
+    // the surface colour so they stay legible over candles and lines.
+    if ($("showSignals").checked) {
+      const r = step < 6 ? 5 : 6.5;
+      for (const s of signals) {
+        if (s.i < a || s.i > b) continue;
+        const buy = s.type === "BUY";
+        const cy = buy ? py(candles[s.i].low) + r + 8 : py(candles[s.i].high) - r - 8;
+        triangle(ctx, px(s.i), cy, r, buy);
+        ctx.strokeStyle = T.surface;
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        ctx.fillStyle = buy ? T.up : T.down;
+        ctx.fill();
+      }
+    }
+
+    // Trend ribbon along the bottom edge.
+    if (hasTrend && $("highlighting").checked) {
+      for (let i = a; i <= b; i++) {
+        if (!Number.isFinite(result.st[i])) continue;
+        ctx.fillStyle = result.trend[i] === 1 ? T.up : T.down;
+        ctx.fillRect(px(i) - step / 2, bottom - 3, Math.ceil(step) + 0.5, 3);
+      }
+    }
+
+    // Crosshair.
+    if (hoverIdx != null && hoverIdx >= a && hoverIdx <= b) {
+      const hx = Math.round(px(hoverIdx)) + 0.5;
+      ctx.strokeStyle = T.text3;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, top);
+      ctx.lineTo(hx, bottom);
+      ctx.stroke();
+      if (!asCandles) {
+        ctx.beginPath();
+        ctx.arc(px(hoverIdx), py(candles[hoverIdx].close), 4, 0, Math.PI * 2);
+        ctx.fillStyle = T.accent;
+        ctx.strokeStyle = T.surface;
+        ctx.lineWidth = 2;
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+
+    // Last-price tag on the price axis (outside the clipped plot).
+    if (yLast >= top && yLast <= bottom) {
+      const label = fmtPrice(last.close, decimals);
       ctx.save();
-
-      if (showOB && smcData.orderBlocks) {
-        for (const ob of smcData.orderBlocks) {
-          const x0 = scales.x.getPixelForValue(ob.i);
-          const yHi = scales.y.getPixelForValue(ob.high);
-          const yLo = scales.y.getPixelForValue(ob.low);
-          const h = Math.abs(yHi - yLo);
-
-          ctx.fillStyle = ob.bias === "bull" ? "rgba(90,155,255,0.16)" : "rgba(255,90,103,0.16)";
-          ctx.strokeStyle = ob.bias === "bull" ? "rgba(90,155,255,0.5)" : "rgba(255,90,103,0.5)";
-          ctx.lineWidth = 1;
-          ctx.fillRect(x0, yHi, right - x0, h);
-          ctx.strokeRect(x0, yHi, right - x0, h);
-        }
-      }
-
-      if (showBosChoch && smcData.structures) {
-        for (const s of smcData.structures) {
-          if (s.i < candles.length * 0.4) continue;
-          const xFrom = scales.x.getPixelForValue(s.fromI);
-          const xTo = scales.x.getPixelForValue(s.i);
-          const yLvl = scales.y.getPixelForValue(s.level);
-          if (yLvl < top || yLvl > bottom) continue;
-
-          const isBull = s.bias === "bull";
-          const isChoch = s.type === "CHoCH";
-          let color;
-          if (isChoch) color = isBull ? "#5a9bff" : "#ffcb4a";
-          else color = isBull ? "#2ddf84" : "#ff5a67";
-
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash(isChoch ? [4, 3] : []);
-          ctx.beginPath();
-          ctx.moveTo(xFrom, yLvl);
-          ctx.lineTo(xTo, yLvl);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          ctx.fillStyle = color;
-          ctx.font = "bold 9px 'Atkinson Hyperlegible Next', sans-serif";
-          ctx.fillText(s.type, xTo + 3, isBull ? yLvl - 6 : yLvl + 12);
-        }
-      }
-
+      ctx.font = `600 11px ${T.font}`;
+      // Wide enough to cover the axis tick it sits on top of.
+      const w = Math.max(ctx.measureText(label).width + 10, chart.width - right - 4);
+      ctx.fillStyle = T.text;
+      ctx.beginPath();
+      ctx.roundRect(right + 3, yLast - 9, w, 18, 4);
+      ctx.fill();
+      ctx.fillStyle = T.surface;
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.fillText(label, right + 8, yLast + 0.5);
       ctx.restore();
     }
+  },
+};
+
+function updateReadout() {
+  if (!chartState) return;
+  const { candles, result, signalAt, hasTrend, decimals } = chartState;
+  const i = hoverIdx ?? candles.length - 1;
+  const c = candles[i];
+  const prev = candles[i - 1];
+  const chg = prev && prev.close ? (c.close - prev.close) / prev.close * 100 : 0;
+
+  const item = (label, value, cls) => {
+    const span = el("span", null, label);
+    span.append(el("b", cls, value));
+    return span;
   };
 
-  // Carry the zoom/pan window across re-renders of the same dataset, so an
-  // auto-refresh or an overlay toggle doesn't throw the user back to full view.
+  const parts = [
+    el("span", "ro-date", formatLocalDateTime(c.date)),
+    item("O", fmtPrice(c.open, decimals)),
+    item("H", fmtPrice(c.high, decimals)),
+    item("L", fmtPrice(c.low, decimals)),
+    item("C", fmtPrice(c.close, decimals)),
+    item("Chg", fmtPct(chg), chg >= 0 ? "ro-up" : "ro-down"),
+  ];
+  if (hasTrend && Number.isFinite(result.st[i])) {
+    parts.push(item("SuperTrend", `${fmtPrice(result.st[i], decimals)} ${result.trend[i] === 1 ? "▲" : "▼"}`));
+  }
+  const signal = signalAt.get(i);
+  if (signal) {
+    const buy = signal.type === "BUY";
+    parts.push(el("b", buy ? "ro-up" : "ro-down", buy ? "▲ Buy signal" : "▼ Sell signal"));
+  }
+  $("readout").replaceChildren(...parts);
+}
+
+function setHover(idx) {
+  if (idx === hoverIdx) return;
+  hoverIdx = idx;
+  updateReadout();
+  if (myChart) myChart.draw();
+}
+
+function updateLegend() {
+  const smcOn = $("smcEnabled").checked;
+  const show = {
+    signals: $("showSignals").checked,
+    ob: smcOn && $("smcOrderBlocks").checked,
+    structure: smcOn && $("smcBosChoch").checked,
+  };
+  for (const li of document.querySelectorAll("[data-legend]")) {
+    li.hidden = !show[li.dataset.legend];
+  }
+}
+
+function renderChart(candles, result, signals, smcData, keepView = false) {
+  const n = candles.length;
+  const period = parseInt($("atrPeriod").value, 10) || 10;
+
+  // Carry the zoom/pan window across re-renders of the same dataset. If the
+  // user is parked at the right edge, follow new candles as they arrive.
   let view = null;
   if (myChart) {
-    if (keepView && myChart.isZoomedOrPanned?.()) {
-      view = { min: myChart.scales.x.min, max: myChart.scales.x.max };
+    if (keepView) {
+      const oldN = myChart.data.labels.length;
+      const { min, max } = myChart.scales.x;
+      const shift = max >= oldN - 1 ? n - oldN : 0;
+      view = { min: min + shift, max: max + shift };
     }
     myChart.destroy();
   }
-  const ctx = $("priceChart").getContext("2d");
 
-  myChart = new Chart(ctx, {
+  chartState = {
+    candles, result, signals, smcData,
+    signalAt: new Map(signals.map(s => [s.i, s])),
+    hasTrend: n > period,
+    decimals: priceDecimals(candles[n - 1].close),
+  };
+  hoverIdx = null;
+
+  const T = themeColors();
+  const tickFont = { family: T.font, size: 11 };
+
+  myChart = new Chart($("priceChart").getContext("2d"), {
     type: "line",
-    data: { labels, datasets },
+    data: {
+      labels: candles.map(c => c.date),
+      // Invisible: it only gives Chart.js the x positions and y domain.
+      datasets: [{ data: candles.map(c => c.close), borderWidth: 0, pointRadius: 0, pointHoverRadius: 0 }],
+    },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      animation: { duration: 250 },
-      interaction: { mode: "index", intersect: false },
+      animation: false,
+      layout: { padding: { top: 6 } },
+      onHover(event, _active, chart) {
+        const { left, right, top, bottom } = chart.chartArea;
+        const inside = event.type !== "mouseout" && event.x >= left && event.x <= right && event.y >= top && event.y <= bottom;
+        if (!inside) return setHover(null);
+        const idx = Math.round(chart.scales.x.getValueForPixel(event.x));
+        setHover(Math.max(0, Math.min(n - 1, idx)));
+      },
       plugins: {
-        legend: { labels: { color: "#8ca0ba", font: { family: "Atkinson Hyperlegible Next", size: 11 }, boxWidth: 14 } },
-        tooltip: {
-          backgroundColor: "#141f31",
-          borderColor: "#314867",
-          borderWidth: 1,
-          titleColor: "#dce7f5",
-          bodyColor: "#c0d0e8",
-          callbacks: {
-            title(context) {
-              if (!context.length) return "";
-              const idx = context[0].dataIndex;
-              return formatLocalDateTime(candles[idx].date);
-            },
-            label(context) {
-              if (context.parsed.y == null) return null;
-              return ` ${context.dataset.label}: ${context.parsed.y.toLocaleString(undefined, { maximumFractionDigits: 4 })}`;
-            }
-          }
-        },
+        legend: { display: false },
+        tooltip: { enabled: false },
         zoom: {
-          zoom: { wheel: { enabled: true }, pinch: { enabled: true }, mode: "x" },
-          pan: { enabled: true, mode: "x" },
-          limits: { x: { minRange: 10 } }
-        }
+          zoom: { wheel: { enabled: true }, pinch: { enabled: true }, mode: "x", onZoom: onViewChange },
+          pan: { enabled: true, mode: "x", onPan: onViewChange },
+          limits: { x: { minRange: 10 } },
+        },
       },
       scales: {
-        x: { ticks: { color: "#8ca0ba", maxTicksLimit: 10, maxRotation: 0 }, grid: { color: "#263247" } },
-        y: { ticks: { color: "#8ca0ba" }, grid: { color: "#263247" } },
-      }
+        x: {
+          grid: { display: false },
+          border: { color: T.grid },
+          // Evenly spaced ticks on stable candle indexes, so labels don't
+          // jitter while panning.
+          afterBuildTicks(axis) {
+            const span = axis.max - axis.min + 1;
+            const every = Math.max(1, Math.ceil(span / Math.max(2, Math.floor(axis.width / 96))));
+            const ticks = [];
+            for (let i = Math.ceil(axis.min / every) * every; i <= axis.max; i += every) ticks.push({ value: i });
+            axis.ticks = ticks;
+          },
+          ticks: {
+            color: T.text3,
+            font: tickFont,
+            maxRotation: 0,
+            autoSkip: false,
+            // Show the date when the day changes, otherwise just the time.
+            callback(value, index, ticks) {
+              const c = candles[value];
+              if (!c) return "";
+              if (isDateOnly(c.date)) return formatShortDay(c.date);
+              const prev = index > 0 ? candles[ticks[index - 1].value] : null;
+              const day = formatShortDay(c.date);
+              return !prev || formatShortDay(prev.date) !== day ? day : formatTime(c.date);
+            },
+          },
+        },
+        y: {
+          position: "right",
+          grid: { color: T.grid },
+          border: { display: false },
+          ticks: {
+            color: T.text3,
+            font: tickFont,
+            maxTicksLimit: 7,
+            includeBounds: false,
+            padding: 8,
+            callback: value => fmtPrice(value, chartState.decimals),
+          },
+        },
+      },
     },
-    plugins: [bgPlugin, signalLabelsPlugin, smcPlugin],
+    plugins: [plotPlugin],
   });
 
-  if (view && view.max < candles.length) myChart.zoomScale("x", view, "none");
-
-  showLoading(false);
-  $("chartWrap").style.display = "block";
+  showEmpty("");
+  updateLegend();
+  setView(view || defaultView(n));
+  updateReadout();
 }
 
-function renderCards(candles, signals) {
-  const buys = signals.filter(s => s.type === "BUY");
-  const sells = signals.filter(s => s.type === "SELL");
-  const last = candles[candles.length - 1];
+/* ── Summary panels ───────────────────────────────────────────────────── */
 
-  $("buyCount").textContent = buys.length;
-  $("sellCount").textContent = sells.length;
-  $("lastBuy").textContent = buys.length ? `Last: ${formatLocalDateTime(buys[buys.length - 1].date)}` : "No buy signals";
-  $("lastSell").textContent = sells.length ? `Last: ${formatLocalDateTime(sells[sells.length - 1].date)}` : "No sell signals";
-  $("candleCount").textContent = candles.length;
-  $("dataRange").textContent = `${formatLocalDay(candles[0].date)} → ${formatLocalDay(last.date)}`;
-  $("lastClose").textContent = last.close.toLocaleString(undefined, { maximumFractionDigits: 4 });
-  $("lastCloseTime").textContent = formatLocalDateTime(last.date);
-
-  $("cardsRow").style.display = "grid";
+function dirIcon(up) {
+  return el("span", "dir " + (up ? "up" : "down"), up ? "▲" : "▼");
 }
 
-function updatePriceDisplay(candles, sym) {
+function renderTiles(candles, result, signals, hasTrend) {
+  const n = candles.length;
+  const last = candles[n - 1];
+  const decimals = priceDecimals(last.close);
+
+  if (hasTrend) {
+    const up = result.trend[n - 1] === 1;
+    let since = n - 1;
+    while (since > 0 && result.trend[since - 1] === result.trend[n - 1] && Number.isFinite(result.st[since - 1])) since--;
+    $("tileTrend").replaceChildren(dirIcon(up), up ? "Uptrend" : "Downtrend");
+    $("tileTrendSub").textContent = `Since ${formatLocalDateTime(candles[since].date)}`;
+
+    const st = result.st[n - 1];
+    const gap = (last.close - st) / last.close * 100;
+    $("tileSt").textContent = fmtPrice(st, decimals);
+    $("tileStSub").textContent = `${Math.abs(gap).toFixed(2)}% ${gap >= 0 ? "below" : "above"} price`;
+  } else {
+    $("tileTrend").textContent = "—";
+    $("tileTrendSub").textContent = "Not enough candles";
+    $("tileSt").textContent = "—";
+    $("tileStSub").textContent = " ";
+  }
+
+  const lastSignal = signals[signals.length - 1];
+  if (lastSignal) {
+    const buy = lastSignal.type === "BUY";
+    $("tileLastSignal").replaceChildren(dirIcon(buy), `${buy ? "Buy" : "Sell"} ${fmtPrice(lastSignal.close, decimals)}`);
+    $("tileLastSignalSub").textContent = formatLocalDateTime(lastSignal.date);
+  } else {
+    $("tileLastSignal").textContent = "None";
+    $("tileLastSignalSub").textContent = "No confirmed signals in range";
+  }
+
+  const buys = signals.filter(s => s.type === "BUY").length;
+  $("tileSignals").textContent = `${buys} buy · ${signals.length - buys} sell`;
+  $("tileSignalsSub").textContent = `${n.toLocaleString()} candles · ${formatShortDay(candles[0].date)} – ${formatShortDay(last.date)}`;
+}
+
+function renderQuote(candles, symbol, interval) {
   const last = candles[candles.length - 1];
   const first = candles[0];
-  const chg = first && first.close ? ((last.close - first.close) / first.close * 100) : 0;
+  const chg = first.close ? (last.close - first.close) / first.close * 100 : 0;
 
-  $("livePrice").textContent = last.close.toLocaleString(undefined, { maximumFractionDigits: 4 });
-  $("livePriceMeta").textContent = sym + ' · ' + formatLocalDateTime(last.date);
-  $("livePriceMeta").style.color = 'var(--muted)';
-
-  const badge = $("chgBadge");
-  const up = chg >= 0;
-  badge.className = 'chg-badge ' + (up ? 'up' : 'down');
-  badge.textContent = (up ? '▲ +' : '▼ ') + chg.toFixed(2) + '%';
-  badge.title = "Change across the displayed range";
-
-  $("priceDisplay").style.display = 'block';
+  $("quoteSymbol").textContent = symbol;
+  $("livePrice").textContent = fmtPrice(last.close, priceDecimals(last.close));
+  $("chgBadge").className = "chg " + (chg >= 0 ? "up" : "down");
+  $("chgBadge").textContent = `${chg >= 0 ? "▲" : "▼"} ${Math.abs(chg).toFixed(2)}%`;
+  $("chgCaption").textContent = `since ${formatShortDay(first.date)}`;
+  $("quoteMeta").textContent = `${INTERVAL_LABELS[interval] || interval} candles · last ${formatLocalDateTime(last.date)}`;
+  document.title = `${symbol} ${$("livePrice").textContent} — OneView`;
 }
 
-function renderTable(signals, symbol, interval) {
-  $("symbolBadge").textContent = `${symbol} · ${interval}`;
+function renderTable(signals, symbol, interval, decimals) {
+  $("symbolBadge").textContent = `${symbol} · ${interval} · ${signals.length}`;
   const tbody = $("signalBody");
 
   if (!signals.length) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px">No signals in this window</td></tr>';
-  } else {
-    tbody.innerHTML = signals.slice().reverse().map((s, idx) => `
-      <tr>
-        <td style="color:var(--muted)">${signals.length - idx}</td>
-        <td>${formatLocalDateTime(s.date)}</td>
-        <td><span class="tag ${s.type.toLowerCase()}">${s.type}</span></td>
-        <td>${s.close.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
-        <td style="color:${s.type === "BUY" ? "var(--green)" : "var(--red)"}">${Number.isFinite(s.st) ? s.st.toLocaleString(undefined, { maximumFractionDigits: 4 }) : "—"}</td>
-        <td style="color:var(--muted);font-size:0.76rem">${formatLocalDateTime(s.flipDate)}</td>
-      </tr>
-    `).join("");
+    const cell = el("td", "empty", "No signals in this range");
+    cell.colSpan = 6;
+    const row = el("tr");
+    row.append(cell);
+    tbody.replaceChildren(row);
+    return;
   }
 
-  $("tableWrap").style.display = "block";
-  setSignalLogCollapsed(isSignalLogCollapsed);
+  tbody.replaceChildren(...signals.slice().reverse().map((s, idx) => {
+    const buy = s.type === "BUY";
+    const tagCell = el("td");
+    tagCell.append(el("span", "tag " + (buy ? "buy" : "sell"), buy ? "▲ Buy" : "▼ Sell"));
+    const row = el("tr");
+    row.append(
+      el("td", "dim", signals.length - idx),
+      el("td", null, formatLocalDateTime(s.date)),
+      tagCell,
+      el("td", "num", fmtPrice(s.close, decimals)),
+      el("td", "num", fmtPrice(s.st, decimals)),
+      el("td", "dim", formatLocalDateTime(s.flipDate)),
+    );
+    return row;
+  }));
 }
+
+/* ── Data flow ────────────────────────────────────────────────────────── */
 
 async function fetchData(symbol, interval) {
   const url = `${API_BASE}/api/ohlcv?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}`;
@@ -725,8 +1034,7 @@ function processLoaded() {
   const period = parseInt($("atrPeriod").value, 10) || 10;
   const mult = parseFloat($("multiplier").value) || 3.0;
   const useRMA = $("atrMethod").value === "rma";
-  const showSig = $("showSignals").checked;
-  const rangeFilter = $("rangeFilter").value;
+  const rangeFilter = getRadio("range");
 
   const candles = applyRangeFilter(lastRawCandles, rangeFilter);
   if (!candles.length) {
@@ -736,48 +1044,43 @@ function processLoaded() {
   const result = calcSuperTrend(candles, period, mult, useRMA);
   const signals = extractSignals(candles, result);
   const smcData = calcSMC(candles);
+  const hasTrend = candles.length > period;
 
   lastCandles = candles;
   lastResult = result;
   lastSignals = signals;
 
   const viewKey = `${symbol}|${interval}|${rangeFilter}`;
-  renderChart(candles, result, signals, showSig, smcData, viewKey === lastViewKey);
+  renderChart(candles, result, signals, smcData, viewKey === lastViewKey);
   lastViewKey = viewKey;
 
-  renderCards(candles, signals);
-  renderTable(signals, symbol, interval);
-  updatePriceDisplay(candles, symbol);
+  renderQuote(candles, symbol, interval);
+  renderTiles(candles, result, signals, hasTrend);
+  renderTable(signals, symbol, interval, priceDecimals(candles[candles.length - 1].close));
+  renderPredefinedTickers();
+  renderFavoriteTickers();
 
-  const badge = $("trendBadge");
-  if (candles.length > period) {
-    const lastTrend = result.trend[result.trend.length - 1];
-    badge.style.display = "inline-flex";
-    badge.className = "trend-badge " + (lastTrend === 1 ? "trend-up" : "trend-down");
-    badge.textContent = lastTrend === 1 ? "Uptrend" : "Downtrend";
-    setStatus(`${candles.length}/${lastRawCandles.length} candles · ${symbol} · ${interval} · updated ${new Date().toLocaleTimeString()}`);
+  if (hasTrend) {
+    setStatus(`Updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}`);
   } else {
-    badge.style.display = "none";
-    setStatus(`Only ${candles.length} candles — need more than the ATR period (${period}) to compute SuperTrend. Widen the range or lower the period.`, "error");
+    setStatus(`Only ${candles.length} candles: SuperTrend needs more than the ATR period (${period}). Widen the range or lower the period.`, "error");
   }
 }
 
 async function fetchAndRun() {
   const symbol = $("symbolInput").value.trim().toUpperCase() || "BTC-USD";
-  const interval = $("intervalSelect").value;
+  const interval = getRadio("interval");
   $("symbolInput").value = symbol;
 
   if (!SYMBOL_RE.test(symbol)) {
-    setStatus(`"${symbol}" is not a valid ticker symbol. Try: BTC-USD, AAPL, EURUSD=X`, "error");
+    setStatus(`"${symbol}" is not a valid ticker symbol. Try BTC-USD, AAPL or EURUSD=X.`, "error");
     return;
   }
 
   // Only the latest request may update the UI; slower earlier ones are dropped.
   const seq = ++fetchSeq;
-  $("empty-state").style.display = "none";
-  $("refreshBtn").disabled = true;
-  setStatus("Fetching data...", "loading");
-  showLoading(true);
+  setLoading(true);
+  setStatus(`Loading ${symbol}…`, "loading");
 
   try {
     const json = await fetchData(symbol, interval);
@@ -788,20 +1091,16 @@ async function fetchAndRun() {
     persistPreferences();
   } catch (err) {
     if (seq !== fetchSeq) return;
-    setStatus(`Error: ${err.message}`, "error");
+    setStatus(err.message, "error");
+    if (!lastCandles) showEmpty(err.message);
   } finally {
-    if (seq === fetchSeq) {
-      showLoading(false);
-      $("refreshBtn").disabled = false;
-    }
+    if (seq === fetchSeq) setLoading(false);
   }
 }
 
 function rerender() {
   if (!lastCandles || !lastResult || !lastSignals) return;
-  const showSig = $("showSignals").checked;
-  const smcData = calcSMC(lastCandles);
-  renderChart(lastCandles, lastResult, lastSignals, showSig, smcData, true);
+  renderChart(lastCandles, lastResult, lastSignals, calcSMC(lastCandles), true);
 }
 
 function recomputeFromRawIfAvailable() {
@@ -810,12 +1109,8 @@ function recomputeFromRawIfAvailable() {
   try {
     processLoaded();
   } catch (err) {
-    setStatus(`Error: ${err.message}`, "error");
+    setStatus(err.message, "error");
   }
-}
-
-function resetZoom() {
-  if (myChart) myChart.resetZoom();
 }
 
 function stopAutoRefresh() {
@@ -824,84 +1119,111 @@ function stopAutoRefresh() {
 }
 
 function toggleAutoRefresh() {
-  const on = $("autoRefresh").checked;
   stopAutoRefresh();
 
-  if (on) {
+  if ($("autoRefresh").checked) {
     countdown = AUTO_REFRESH_SECS;
-
-    const tick = () => {
+    $("countdownText").textContent = `${countdown}s`;
+    countdownInterval = setInterval(() => {
       countdown -= 1;
-      $("countdownText").textContent = `(${countdown}s)`;
       if (countdown <= 0) {
         countdown = AUTO_REFRESH_SECS;
         fetchAndRun();
       }
-    };
-
-    countdownInterval = setInterval(tick, 1000);
+      $("countdownText").textContent = `${countdown}s`;
+    }, 1000);
   }
 
   persistPreferences();
 }
 
-function initEvents() {
-  $("refreshBtn").addEventListener("click", fetchAndRun);
-  $("toggleSignalLogBtn").addEventListener("click", toggleSignalLog);
+/* ── Theme ────────────────────────────────────────────────────────────── */
 
-  $("intervalSelect").addEventListener("change", () => {
-    autoConfirmBars($("intervalSelect").value);
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function toggleTheme() {
+  const current = document.documentElement.dataset.theme || (darkQuery.matches ? "dark" : "light");
+  const next = current === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  saveJSON(THEME_KEY, next);
+  rerender();
+}
+
+/* ── Wiring ───────────────────────────────────────────────────────────── */
+
+function onRadioChange(name, handler) {
+  for (const input of document.querySelectorAll(`input[name="${name}"]`)) {
+    input.addEventListener("change", handler);
+  }
+}
+
+function initEvents() {
+  $("symbolForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    fetchAndRun();
+  });
+  $("refreshBtn").addEventListener("click", fetchAndRun);
+  $("autoRefresh").addEventListener("change", toggleAutoRefresh);
+  $("themeToggle").addEventListener("click", toggleTheme);
+  darkQuery.addEventListener("change", rerender);
+
+  onRadioChange("interval", () => {
+    autoConfirmBars(getRadio("interval"));
     persistPreferences();
     fetchAndRun();
   });
-
-  $("symbolInput").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") fetchAndRun();
+  onRadioChange("range", recomputeFromRawIfAvailable);
+  onRadioChange("chartType", () => {
+    persistPreferences();
+    if (myChart) myChart.draw();
   });
 
-  $("addFavoriteBtn").addEventListener("click", () => {
+  $("favoriteForm").addEventListener("submit", (event) => {
+    event.preventDefault();
     addFavorite($("favoriteInput").value);
     $("favoriteInput").value = "";
   });
 
-  $("favoriteInput").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      addFavorite($("favoriteInput").value);
-      $("favoriteInput").value = "";
-    }
+  $("toggleSignalLogBtn").addEventListener("click", () => setSignalLogCollapsed(!isSignalLogCollapsed));
+  $("viewLatestBtn").addEventListener("click", () => chartState && setView(defaultView(chartState.candles.length)));
+  $("viewAllBtn").addEventListener("click", () => chartState && setView({ min: 0, max: chartState.candles.length - 1 }));
+
+  const canvas = $("priceChart");
+  canvas.addEventListener("dblclick", () => chartState && setView({ min: 0, max: chartState.candles.length - 1 }));
+  canvas.addEventListener("blur", () => setHover(null));
+  // Arrow keys step the crosshair one candle at a time.
+  canvas.addEventListener("keydown", (event) => {
+    if (!myChart || !chartState) return;
+    if (event.key === "Escape") return setHover(null);
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const [a, b] = visibleRange(myChart);
+    const from = hoverIdx ?? b + 1;
+    setHover(Math.max(a, Math.min(b, from + (event.key === "ArrowLeft" ? -1 : 1))));
   });
 
-  $("resetZoomBtn").addEventListener("click", resetZoom);
-  $("priceChart").addEventListener("dblclick", resetZoom);
-  $("autoRefresh").addEventListener("change", toggleAutoRefresh);
-
-  [
-    "showSignals", "highlighting", "smcEnabled", "smcBosChoch", "smcOrderBlocks"
-  ].forEach(id => {
+  for (const id of ["showSignals", "highlighting", "smcEnabled", "smcBosChoch", "smcOrderBlocks"]) {
     $(id).addEventListener("change", () => {
       persistPreferences();
-      rerender();
+      updateLegend();
+      if (myChart) myChart.draw();
     });
-  });
+  }
 
-  [
-    "atrPeriod", "multiplier", "atrMethod", "confirmBars", "rangeFilter",
-    "smcOBCount", "smcSwingLen"
-  ].forEach(id => {
+  for (const id of ["atrPeriod", "multiplier", "atrMethod", "confirmBars", "smcOBCount", "smcSwingLen"]) {
     $(id).addEventListener("change", recomputeFromRawIfAvailable);
-  });
-
-  ["symbolInput"].forEach(id => $(id).addEventListener("change", persistPreferences));
+  }
 }
 
 function init() {
-  isSignalLogCollapsed = loadSignalLogCollapsed();
-  setSignalLogCollapsed(isSignalLogCollapsed);
+  Chart.defaults.font.family = themeColors().font;
+  setSignalLogCollapsed(loadSignalLogCollapsed());
 
   applyPreferences();
   initEvents();
   renderPredefinedTickers();
   renderFavoriteTickers();
+  $("quoteSymbol").textContent = $("symbolInput").value.trim().toUpperCase() || "BTC-USD";
 
   if ($("autoRefresh").checked) toggleAutoRefresh();
   fetchAndRun();

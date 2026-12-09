@@ -5,203 +5,235 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>OneView — Live Intraday</title>
   <meta name="description" content="OneView charts live intraday stock, crypto and forex prices with SuperTrend buy/sell signals and Smart Money Concepts overlays.">
-  <meta name="theme-color" content="#0b1018">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1018'/%3E%3Cpath d='M5 22l7-8 5 4 10-11' fill='none' stroke='%232ddf84' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <meta name="theme-color" content="#0a0d12">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2311151c'/%3E%3Cpath d='M6 21l6.5-7 5 4L26 9' fill='none' stroke='%230fb5ae' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <script>
+    // Apply a saved theme before first paint to avoid a flash.
+    try {
+      var t = JSON.parse(localStorage.getItem("oneview.theme.v1"));
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&display=swap">
+  <link rel="stylesheet" href="/styles.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.0.1/chartjs-plugin-zoom.min.js"></script>
-  <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header>
-    <div class="logo">
-      <h1>OneView</h1>
-      <span>Live Intraday</span>
-      <span class="version-pill">v1.9.0</span>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="8" fill="var(--text)"/>
+        <path d="M6 21l6.5-7 5 4L26 9" fill="none" stroke="var(--bg)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>OneView</span>
     </div>
-    <div class="price-display" id="priceDisplay" style="display:none">
-      <div class="price-row">
-        <div class="price" id="livePrice">—</div>
-        <span class="chg-badge" id="chgBadge"></span>
-      </div>
-      <div class="price-meta" id="livePriceMeta">—</div>
-    </div>
+
+    <form class="search" id="symbolForm" role="search">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input type="text" id="symbolInput" value="BTC-USD" placeholder="Ticker, e.g. AAPL or BTC-USD" aria-label="Ticker symbol" maxlength="20" autocomplete="off" spellcheck="false">
+      <button type="submit">Go</button>
+    </form>
+
+    <div class="topbar-spacer"></div>
+
+    <button class="icon-btn" id="themeToggle" type="button" aria-label="Switch between light and dark theme" title="Switch theme">
+      <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>
+      <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
   </header>
 
-  <div class="app-layout">
-    <main class="main-column">
-      <div class="status-row" id="statusRow" style="display:none">
-        <span class="dot" id="statusDot"></span>
-        <span class="status-text" id="statusText"></span>
-        <span class="trend-badge" id="trendBadge" style="display:none"></span>
+  <div class="layout">
+    <main class="main-column" id="mainColumn">
+      <section class="quote" aria-live="polite">
+        <div class="quote-symbol" id="quoteSymbol">BTC-USD</div>
+        <div class="quote-price">
+          <span class="price" id="livePrice">—</span>
+          <span class="chg" id="chgBadge"></span>
+          <span class="chg-caption" id="chgCaption"></span>
+        </div>
+        <div class="quote-meta" id="quoteMeta"></div>
+      </section>
+
+      <div class="toolbar">
+        <fieldset class="seg">
+          <legend class="sr-only">Candle interval</legend>
+          <label><input type="radio" name="interval" value="1m"><span>1m</span></label>
+          <label><input type="radio" name="interval" value="5m" checked><span>5m</span></label>
+          <label><input type="radio" name="interval" value="15m"><span>15m</span></label>
+          <label><input type="radio" name="interval" value="30m"><span>30m</span></label>
+          <label><input type="radio" name="interval" value="1d"><span>1D</span></label>
+        </fieldset>
+
+        <fieldset class="seg">
+          <legend class="sr-only">Data range</legend>
+          <label><input type="radio" name="range" value="all" checked><span>All</span></label>
+          <label><input type="radio" name="range" value="last-day"><span>Last day</span></label>
+          <label><input type="radio" name="range" value="last-24h"><span>24h</span></label>
+        </fieldset>
+
+        <fieldset class="seg">
+          <legend class="sr-only">Chart type</legend>
+          <label><input type="radio" name="chartType" value="candles" checked><span>Candles</span></label>
+          <label><input type="radio" name="chartType" value="line"><span>Line</span></label>
+        </fieldset>
+
+        <div class="toolbar-spacer"></div>
+
+        <label class="auto-refresh">
+          <input type="checkbox" class="switch" id="autoRefresh">
+          Auto-refresh <span id="countdownText"></span>
+        </label>
+        <button class="icon-btn" id="refreshBtn" type="button" aria-label="Refresh data" title="Refresh">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.2"/><path d="M20 4v7h-7"/></svg>
+        </button>
       </div>
 
-      <div class="chart-wrap" id="chartWrap" style="display:none">
-        <div id="loading-overlay">
-          <div class="spinner"></div>
-          <span>Fetching data...</span>
+      <section class="card chart-card">
+        <div class="chart-head">
+          <div class="readout" id="readout"></div>
+          <ul class="legend" aria-label="Chart legend">
+            <li><span class="key key-line key-up"></span>SuperTrend up</li>
+            <li><span class="key key-line key-down"></span>SuperTrend down</li>
+            <li data-legend="signals"><span class="key key-tri-up"></span>Buy</li>
+            <li data-legend="signals"><span class="key key-tri-down"></span>Sell</li>
+            <li data-legend="ob"><span class="key key-zone"></span>Order block</li>
+            <li data-legend="structure"><span class="key key-line key-dash"></span>Structure break</li>
+          </ul>
         </div>
-        <canvas id="priceChart"></canvas>
-        <div class="chart-hint">
-          <span>Scroll to zoom · Drag to pan · Double-click to reset</span>
-          <button class="btn-reset-zoom" id="resetZoomBtn" type="button">Reset Zoom</button>
-        </div>
-      </div>
 
-      <div class="cards" id="cardsRow" style="display:none">
-        <div class="card buy">
-          <div class="card-label">Buy Signals</div>
-          <div class="card-value" id="buyCount">0</div>
-          <div class="card-sub" id="lastBuy">—</div>
+        <div class="chart-area">
+          <canvas id="priceChart" tabindex="0" role="img" aria-label="Price chart. Use the left and right arrow keys to read values candle by candle."></canvas>
+          <div class="chart-empty" id="chartEmpty">Loading market data…</div>
         </div>
-        <div class="card sell">
-          <div class="card-label">Sell Signals</div>
-          <div class="card-value" id="sellCount">0</div>
-          <div class="card-sub" id="lastSell">—</div>
-        </div>
-        <div class="card">
-          <div class="card-label">Candles</div>
-          <div class="card-value" id="candleCount">0</div>
-          <div class="card-sub" id="dataRange">—</div>
-        </div>
-        <div class="card">
-          <div class="card-label">Last Close</div>
-          <div class="card-value small" id="lastClose">—</div>
-          <div class="card-sub" id="lastCloseTime">—</div>
-        </div>
-      </div>
 
-      <div id="empty-state">
-        Select a ticker to run analysis.<br>
-        Examples: <code>BTC-USD</code> · <code>AAPL</code> · <code>EURUSD=X</code>
-      </div>
-
-      <div class="table-wrap" id="tableWrap" style="display:none">
-        <div class="table-header">
-          <h3>Signal Log</h3>
-          <div class="table-actions">
-            <span id="symbolBadge"></span>
-            <button class="btn-toggle-log" id="toggleSignalLogBtn" type="button">Show</button>
+        <div class="chart-foot">
+          <div class="status loading" id="statusRow">
+            <span class="status-dot"></span>
+            <span id="statusText">Loading…</span>
+            <span class="status-hint">· Scroll to zoom, drag to pan</span>
           </div>
+          <div class="view-btns">
+            <button class="btn-ghost" id="viewLatestBtn" type="button" title="Zoom to the most recent candles">Latest</button>
+            <button class="btn-ghost" id="viewAllBtn" type="button" title="Show the full range (or double-click the chart)">Fit all</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="tiles" aria-label="Summary">
+        <div class="card tile">
+          <div class="tile-label">Trend</div>
+          <div class="tile-value" id="tileTrend">—</div>
+          <div class="tile-sub" id="tileTrendSub">&nbsp;</div>
+        </div>
+        <div class="card tile">
+          <div class="tile-label">SuperTrend level</div>
+          <div class="tile-value" id="tileSt">—</div>
+          <div class="tile-sub" id="tileStSub">&nbsp;</div>
+        </div>
+        <div class="card tile">
+          <div class="tile-label">Last signal</div>
+          <div class="tile-value" id="tileLastSignal">—</div>
+          <div class="tile-sub" id="tileLastSignalSub">&nbsp;</div>
+        </div>
+        <div class="card tile">
+          <div class="tile-label">Signals in range</div>
+          <div class="tile-value" id="tileSignals">—</div>
+          <div class="tile-sub" id="tileSignalsSub">&nbsp;</div>
+        </div>
+      </section>
+
+      <section class="card" id="tableWrap">
+        <div class="log-head">
+          <h2>Signal log<span class="muted" id="symbolBadge"></span></h2>
+          <button class="btn-ghost" id="toggleSignalLogBtn" type="button" aria-controls="tableScroll">Show</button>
         </div>
         <div class="table-scroll" id="tableScroll" style="display:none">
           <table>
             <thead>
               <tr>
                 <th>#</th>
-                <th>Confirmed At</th>
+                <th>Confirmed at</th>
                 <th>Signal</th>
-                <th>Close</th>
-                <th>SuperTrend</th>
-                <th>Flip Started</th>
+                <th class="num">Close</th>
+                <th class="num">SuperTrend</th>
+                <th>Flip started</th>
               </tr>
             </thead>
             <tbody id="signalBody"></tbody>
           </table>
         </div>
-      </div>
+      </section>
     </main>
 
     <aside class="side-column">
-      <section class="panel">
-        <h2 class="panel-title">Select + Indicators + Filters</h2>
-        <div class="fetch-bar">
-          <input type="text" id="symbolInput" value="BTC-USD" placeholder="BTC-USD" title="Yahoo Finance ticker" aria-label="Ticker symbol" maxlength="20" autocomplete="off" spellcheck="false">
-          <select id="intervalSelect" aria-label="Candle interval">
-            <option value="1m">1 Minute</option>
-            <option value="5m" selected>5 Minutes</option>
-            <option value="15m">15 Minutes</option>
-            <option value="30m">30 Minutes</option>
-            <option value="1d">1 Day</option>
-          </select>
-          <button class="btn btn-refresh" id="refreshBtn" type="button">Refresh</button>
-          <div class="auto-wrap">
-            <label class="toggle">
-              <input type="checkbox" id="autoRefresh">
-              <span class="slider"></span>
-            </label>
-            Auto-refresh <span id="countdownText"></span>
-          </div>
-        </div>
+      <section class="card panel">
+        <h2>Watchlist</h2>
+        <div id="predefinedTickerList" class="chips"></div>
+        <h3>My favorites</h3>
+        <form class="add-row" id="favoriteForm">
+          <input type="text" id="favoriteInput" placeholder="Add a ticker" aria-label="Ticker to add to favorites" maxlength="20" autocomplete="off" spellcheck="false">
+          <button class="btn" type="submit">Add</button>
+        </form>
+        <div id="favoriteTickerList" class="chips"></div>
+      </section>
 
-        <p class="helper-note">Tip: Press <kbd>Enter</kbd> in symbol, or click a ticker below to run instantly.</p>
-
-        <div class="st-controls">
-          <div class="ctrl-pill">
-            <label for="atrPeriod">ATR Period <span class="help" tabindex="0" data-tip="How many candles to measure volatility. Example: 10 means use the last 10 candles.">?</span></label>
-            <input type="number" id="atrPeriod" value="10" min="1" max="100">
+      <section class="card panel">
+        <h2>SuperTrend</h2>
+        <div class="field-grid">
+          <div class="field">
+            <label for="atrPeriod">ATR period <span class="help" tabindex="0" data-tip="How many candles are used to measure volatility. 10 means the last 10 candles.">?</span></label>
+            <input class="input" type="number" id="atrPeriod" value="10" min="1" max="100">
           </div>
-          <div class="ctrl-pill">
-            <label for="multiplier">Multiplier <span class="help" tabindex="0" data-tip="How far the SuperTrend line sits from price. Example: 3.0 = wider bands, fewer signals.">?</span></label>
-            <input type="number" id="multiplier" value="3.0" step="0.1" min="0.1">
+          <div class="field">
+            <label for="multiplier">Multiplier <span class="help" tabindex="0" data-tip="How far the SuperTrend line sits from price. Higher values give wider bands and fewer signals.">?</span></label>
+            <input class="input" type="number" id="multiplier" value="3.0" step="0.1" min="0.1">
           </div>
-          <div class="ctrl-pill">
-            <label for="atrMethod">ATR Method <span class="help" tabindex="0" data-tip="RMA is smoother (Wilder style). SMA reacts faster but can be noisier.">?</span></label>
-            <select id="atrMethod">
+          <div class="field">
+            <label for="atrMethod">ATR method <span class="help" tabindex="0" data-tip="Wilder RMA is smoother. SMA reacts faster but is noisier.">?</span></label>
+            <select class="input" id="atrMethod">
               <option value="rma">Wilder RMA</option>
               <option value="sma">SMA</option>
             </select>
           </div>
-          <div class="ctrl-pill">
-            <label for="confirmBars">Confirm Bars <span class="help" tabindex="0" data-tip="Signal appears only after this many candles agree. Example: 5 means wait 5 candles before Buy/Sell.">?</span></label>
-            <input type="number" id="confirmBars" value="5" min="1" max="50">
+          <div class="field">
+            <label for="confirmBars">Confirm bars <span class="help" tabindex="0" data-tip="A signal appears only after the new trend has held for this many candles.">?</span></label>
+            <input class="input" type="number" id="confirmBars" value="5" min="1" max="50">
           </div>
+        </div>
 
-          <div class="ctrl-pill">
-            <label for="rangeFilter">Range</label>
-            <select id="rangeFilter">
-              <option value="all" selected>All</option>
-              <option value="last-day">Last Day</option>
-              <option value="last-24h">Last 24 Hours</option>
-            </select>
+        <h3>Overlays</h3>
+        <label class="toggle-row">Buy / sell signals <input type="checkbox" class="switch" id="showSignals" checked></label>
+        <label class="toggle-row">Trend ribbon <input type="checkbox" class="switch" id="highlighting" checked></label>
+        <label class="toggle-row">Smart Money Concepts <input type="checkbox" class="switch" id="smcEnabled" checked></label>
+        <label class="toggle-row sub">BOS / CHoCH <input type="checkbox" class="switch" id="smcBosChoch" checked></label>
+        <label class="toggle-row sub">Order blocks <input type="checkbox" class="switch" id="smcOrderBlocks" checked></label>
+
+        <div class="field-grid" style="margin-top:8px">
+          <div class="field">
+            <label for="smcOBCount">Order blocks shown</label>
+            <input class="input" type="number" id="smcOBCount" value="5" min="1" max="20">
           </div>
-          <label class="ctrl-pill checkbox-pill"><input type="checkbox" id="showSignals" checked> Show Signals</label>
-          <label class="ctrl-pill checkbox-pill"><input type="checkbox" id="highlighting" checked> Highlight Trend</label>
-
-          <details class="advanced-controls">
-            <summary>Advanced (SMC Overlays)</summary>
-            <div class="advanced-grid">
-              <label class="ctrl-pill checkbox-pill"><input type="checkbox" id="smcEnabled" checked> Smart Money</label>
-              <label class="ctrl-pill checkbox-pill"><input type="checkbox" id="smcBosChoch" checked> BOS / CHoCH</label>
-              <label class="ctrl-pill checkbox-pill"><input type="checkbox" id="smcOrderBlocks" checked> Order Blocks</label>
-              <div class="ctrl-pill">
-                <label for="smcOBCount">OB Count</label>
-                <input type="number" id="smcOBCount" value="5" min="1" max="20">
-              </div>
-              <div class="ctrl-pill">
-                <label for="smcSwingLen">Swing Len</label>
-                <input type="number" id="smcSwingLen" value="5" min="2" max="50">
-              </div>
-            </div>
-          </details>
+          <div class="field">
+            <label for="smcSwingLen">Swing length</label>
+            <input class="input" type="number" id="smcSwingLen" value="5" min="2" max="50">
+          </div>
         </div>
       </section>
 
-      <section class="panel">
-        <h2 class="panel-title">Quick Tickers</h2>
-        <div id="predefinedTickerList" class="ticker-grid"></div>
-      </section>
-
-      <section class="panel">
-        <h2 class="panel-title">My Favorites</h2>
-        <div class="favorite-add-row">
-          <input type="text" id="favoriteInput" placeholder="Add ticker (e.g. MSFT)" aria-label="Ticker to add to favorites" maxlength="20" autocomplete="off" spellcheck="false">
-          <button class="btn btn-small" id="addFavoriteBtn" type="button">Add</button>
-        </div>
-        <div id="favoriteTickerList" class="ticker-grid"></div>
-      </section>
-
-      <section class="panel">
-        <h2 class="panel-title">Indicator Help</h2>
+      <section class="card panel">
         <details>
-          <summary>Simple guide for beginners</summary>
+          <summary>What do these indicators mean?</summary>
           <ul class="help-list">
-            <li><strong>ATR Period:</strong> how many candles are used to measure volatility. Example: 10.</li>
-            <li><strong>Multiplier:</strong> how strict trend bands are. Example: 3.0 gives fewer but stronger signals.</li>
-            <li><strong>Confirm Bars:</strong> how long trend must stay before signaling. Example: 5 bars avoids noise.</li>
-            <li><strong>BOS:</strong> break of structure. Trend continuation signal.</li>
-            <li><strong>CHoCH:</strong> change of character. Possible trend reversal.</li>
-            <li><strong>Order Block:</strong> zone where larger players likely entered before a move.</li>
+            <li><strong>SuperTrend</strong> is a trailing line built from volatility (ATR). Price above it means uptrend, below means downtrend.</li>
+            <li><strong>Buy / sell signals</strong> appear when the trend flips and then holds for the number of confirm bars.</li>
+            <li><strong>BOS</strong> (break of structure) is price breaking a prior swing in the direction of the trend: continuation.</li>
+            <li><strong>CHoCH</strong> (change of character) is a break against the trend: a possible reversal.</li>
+            <li><strong>Order block</strong> is the zone where larger players likely entered before a strong move.</li>
           </ul>
         </details>
       </section>
@@ -209,9 +241,10 @@
   </div>
 
   <footer class="site-footer">
-    Market data from Yahoo Finance and may be delayed. Signals are for educational purposes only and are not financial advice.
+    Market data from Yahoo Finance and may be delayed. Signals are for educational purposes only and are not financial advice. · OneView v2.0.0
   </footer>
+</div>
 
-  <script src="/main.js"></script>
+<script src="/main.js"></script>
 </body>
 </html>

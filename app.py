@@ -74,7 +74,7 @@ def get_ohlcv():
             idx = idx.tz_convert("UTC").tz_localize(None)
         dates = idx.strftime("%Y-%m-%d %H:%M")
 
-    prices = df[OHLC].astype(float).round(4)
+    prices = df[OHLC].astype(float).round(6)
     if "Volume" in df.columns:
         volumes = df["Volume"].fillna(0).astype("int64").tolist()
     else:

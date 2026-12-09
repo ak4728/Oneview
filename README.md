@@ -10,9 +10,11 @@ A single-page dashboard that charts live stock, crypto and forex prices from Yah
 
 - SuperTrend with configurable ATR period, multiplier, ATR method (Wilder RMA or SMA) and confirmation bars
 - Smart Money overlays: break of structure, change of character and unmitigated order blocks
+- Candlestick or line chart with a crosshair readout (open, high, low, close, SuperTrend) and a price axis that rescales to what is on screen
 - Intervals from 1 minute to 1 day, with range filters (all, last day, last 24 hours)
-- Quick tickers and your own favorites list
+- Watchlist of quick tickers plus your own favorites
 - Zoom and pan, optional 60-second auto-refresh, and a signal log
+- Light and dark themes (follows your system, with a toggle)
 - Settings and favorites are remembered in your browser's local storage
 
 ## Quick start
