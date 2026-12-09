@@ -7,6 +7,7 @@ const PREDEFINED_TICKERS = [
   "BTC-USD", "ETH-USD", "SOL-USD", "AAPL", "TSLA", "NVDA", "MSFT", "EURUSD=X"
 ];
 const CONFIRM_DEFAULTS = { "1m": 10, "5m": 5, "15m": 4, "30m": 3, "1d": 2 };
+const INTERVAL_MS = { "1m": 60e3, "5m": 300e3, "15m": 900e3, "30m": 1800e3, "1d": 86400e3 };
 const INTERVAL_LABELS = { "1m": "1-minute", "5m": "5-minute", "15m": "15-minute", "30m": "30-minute", "1d": "Daily" };
 const SYMBOL_RE = /^[A-Z0-9.\-=^]{1,20}$/;
 const AUTO_REFRESH_SECS = 60;
@@ -26,6 +27,7 @@ let lastViewKey = null;   // identifies the dataset the current zoom applies to
 let lastCandles = null;
 let lastResult = null;
 let lastSignals = null;
+let lastSmc = null;
 let isSignalLogCollapsed = true;
 
 function $(id) { return document.getElementById(id); }
@@ -352,10 +354,21 @@ function calcSuperTrend(candles, period, mult, useRMA) {
   return { up, dn, trend, st };
 }
 
-function extractSignals(candles, result) {
+// True while the newest candle is still trading: its close, and so the trend
+// on it, can still change.
+function isLastCandleForming(candles, interval) {
+  const ms = INTERVAL_MS[interval];
+  if (!ms || !candles.length) return false;
+  const start = parseDate(candles[candles.length - 1].date).getTime();
+  return Number.isFinite(start) && start + ms > Date.now();
+}
+
+function extractSignals(candles, result, interval) {
   const confirmBars = Math.max(1, parseInt($("confirmBars").value, 10) || 3);
   const signals = [];
-  const n = candles.length;
+  // A signal is only issued on a closed candle, so it never appears and then
+  // vanishes as the live candle moves.
+  const n = candles.length - (isLastCandleForming(candles, interval) ? 1 : 0);
 
   let inFlip = false;
   let flipDir = 0;
@@ -377,16 +390,20 @@ function extractSignals(candles, result) {
 
     // Checked on the flip bar too, so "Confirm bars = 1" signals immediately.
     if (inFlip && consecutiveCount >= confirmBars) {
+      inFlip = false;
+      // A flip that failed to confirm and then reverted would repeat the
+      // previous signal; the position it called for never changed.
+      const type = flipDir === 1 ? "BUY" : "SELL";
+      if (signals.length && signals[signals.length - 1].type === type) continue;
       signals.push({
         i,
         flipBar,
-        type: flipDir === 1 ? "BUY" : "SELL",
+        type,
         date: candles[i].date,
         close: candles[i].close,
         st: result.st[i],
         flipDate: candles[flipBar].date,
       });
-      inFlip = false;
     }
   }
 
@@ -445,6 +462,26 @@ function calcSMC(candles) {
       }
       prevLow = swing;
     }
+  }
+
+  // The loop above only looks for a break of a swing when a later swing of
+  // the same kind exists. Check the latest swing high and low against the
+  // remaining candles too, so the most recent break shows as it happens.
+  const recent = [];
+  for (const [swing, bias] of [[prevHigh, "bull"], [prevLow, "bear"]]) {
+    if (!swing) continue;
+    for (let ci = swing.i + 1; ci < n; ci++) {
+      const broke = bias === "bull" ? candles[ci].close > swing.price : candles[ci].close < swing.price;
+      if (broke) {
+        recent.push({ i: ci, bias, level: swing.price, fromI: swing.i });
+        break;
+      }
+    }
+  }
+  for (const s of recent.sort((a, b) => a.i - b.i)) {
+    const type = structureBias && structureBias !== s.bias ? "CHoCH" : "BOS";
+    structures.push({ ...s, type });
+    structureBias = s.bias;
   }
 
   const orderBlocks = [];
@@ -819,8 +856,6 @@ function updateLegend() {
 
 function renderChart(candles, result, signals, smcData, keepView = false) {
   const n = candles.length;
-  const period = parseInt($("atrPeriod").value, 10) || 10;
-
   // Carry the zoom/pan window across re-renders of the same dataset. If the
   // user is parked at the right edge, follow new candles as they arrive.
   let view = null;
@@ -837,7 +872,7 @@ function renderChart(candles, result, signals, smcData, keepView = false) {
   chartState = {
     candles, result, signals, smcData,
     signalAt: new Map(signals.map(s => [s.i, s])),
-    hasTrend: n > period,
+    hasTrend: Number.isFinite(result.st[n - 1]),
     decimals: priceDecimals(candles[n - 1].close),
   };
   hoverIdx = null;
@@ -970,7 +1005,7 @@ function renderTiles(candles, result, signals, hasTrend) {
   $("tileSignalsSub").textContent = `${n.toLocaleString()} candles · ${formatShortDay(candles[0].date)} – ${formatShortDay(last.date)}`;
 }
 
-function renderQuote(candles, symbol, interval) {
+function renderQuote(candles, symbol, interval, forming) {
   const last = candles[candles.length - 1];
   const first = candles[0];
   const chg = first.close ? (last.close - first.close) / first.close * 100 : 0;
@@ -980,7 +1015,7 @@ function renderQuote(candles, symbol, interval) {
   $("chgBadge").className = "chg " + (chg >= 0 ? "up" : "down");
   $("chgBadge").textContent = `${chg >= 0 ? "▲" : "▼"} ${Math.abs(chg).toFixed(2)}%`;
   $("chgCaption").textContent = `since ${formatShortDay(first.date)}`;
-  $("quoteMeta").textContent = `${INTERVAL_LABELS[interval] || interval} candles · last ${formatLocalDateTime(last.date)}`;
+  $("quoteMeta").textContent = `${INTERVAL_LABELS[interval] || interval} candles · last ${formatLocalDateTime(last.date)}${forming ? " (still forming)" : ""}`;
   document.title = `${symbol} ${$("livePrice").textContent} — OneView`;
 }
 
@@ -1041,20 +1076,39 @@ function processLoaded() {
     throw new Error("No candles left after filter. Try a wider range.");
   }
 
-  const result = calcSuperTrend(candles, period, mult, useRMA);
-  const signals = extractSignals(candles, result);
-  const smcData = calcSMC(candles);
-  const hasTrend = candles.length > period;
+  // Indicators are computed on everything loaded and then cut down to the
+  // chosen range, so a narrower range shows the same signals, not ones
+  // recomputed from a cold start. The range is always the newest candles.
+  const all = lastRawCandles;
+  const offset = all.length - candles.length;
+  const full = calcSuperTrend(all, period, mult, useRMA);
+  const result = {
+    up: full.up.slice(offset), dn: full.dn.slice(offset),
+    trend: full.trend.slice(offset), st: full.st.slice(offset),
+  };
+  const signals = extractSignals(all, full, interval)
+    .filter(s => s.i >= offset)
+    .map(s => ({ ...s, i: s.i - offset, flipBar: Math.max(0, s.flipBar - offset) }));
+  const fullSmc = calcSMC(all);
+  const smcData = {
+    structures: fullSmc.structures
+      .filter(s => s.i >= offset)
+      .map(s => ({ ...s, i: s.i - offset, fromI: Math.max(0, s.fromI - offset) })),
+    orderBlocks: fullSmc.orderBlocks.map(ob => ({ ...ob, i: Math.max(0, ob.i - offset) })),
+  };
+  const hasTrend = Number.isFinite(result.st[result.st.length - 1]);
+  const forming = isLastCandleForming(all, interval);
 
   lastCandles = candles;
   lastResult = result;
   lastSignals = signals;
+  lastSmc = smcData;
 
   const viewKey = `${symbol}|${interval}|${rangeFilter}`;
   renderChart(candles, result, signals, smcData, viewKey === lastViewKey);
   lastViewKey = viewKey;
 
-  renderQuote(candles, symbol, interval);
+  renderQuote(candles, symbol, interval, forming);
   renderTiles(candles, result, signals, hasTrend);
   renderTable(signals, symbol, interval, priceDecimals(candles[candles.length - 1].close));
   renderPredefinedTickers();
@@ -1063,7 +1117,7 @@ function processLoaded() {
   if (hasTrend) {
     setStatus(`Updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })}`);
   } else {
-    setStatus(`Only ${candles.length} candles: SuperTrend needs more than the ATR period (${period}). Widen the range or lower the period.`, "error");
+    setStatus(`Only ${all.length} candles: SuperTrend needs more than the ATR period (${period}). Widen the range or lower the period.`, "error");
   }
 }
 
@@ -1100,7 +1154,7 @@ async function fetchAndRun() {
 
 function rerender() {
   if (!lastCandles || !lastResult || !lastSignals) return;
-  renderChart(lastCandles, lastResult, lastSignals, calcSMC(lastCandles), true);
+  renderChart(lastCandles, lastResult, lastSignals, lastSmc, true);
 }
 
 function recomputeFromRawIfAvailable() {
